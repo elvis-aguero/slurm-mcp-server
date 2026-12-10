@@ -9,7 +9,9 @@
   },
   "scripts": {
     "start": "node index.mjs",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/*.test.mjs && HPC_SHELL=legacy node --test test/protocol.test.mjs",
+    "test:legacy": "HPC_SHELL=legacy node --test test/protocol.test.mjs",
+    "bench": "node bench/bench.mjs",
     "test:live": "node scripts/live-smoke.mjs"
   },
   "keywords": [
@@ -39,6 +41,7 @@
   },
   "files": [
     "index.mjs",
+    "lib/",
     "docs/"
   ]
 }

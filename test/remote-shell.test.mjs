@@ -1,0 +1,136 @@
+// RemoteShell against a REAL local bash (no ssh, no fake): the framing, isolation, timeout and recovery guarantees.
+import { test, describe, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { RemoteShell, ShellError } from '../lib/remote-shell.mjs';
+
+const live = new Set();
+const bash = (pre = '') => () => spawn('bash', ['-c', `${pre}exec bash --noprofile --norc -s`], { stdio: ['pipe', 'pipe', 'pipe'] });
+const mk = (o = {}) => { const s = new RemoteShell({ spawn: bash(o.pre), graceMs: 200, ...o }); live.add(s); return s; };
+afterEach(() => { for (const s of live) s.close(); live.clear(); });
+
+describe('framing', () => {
+  test('stdout, stderr and the exit code stay separate', async () => {
+    const s = mk();
+    const r = await s.run('echo out; echo err >&2; exit 3');
+    assert.deepEqual([r.stdout, r.stderr, r.code], ['out\n', 'err\n', 3]);
+  });
+  test('output without a trailing newline and empty output are exact', async () => {
+    const s = mk();
+    assert.equal((await s.run('printf abc')).stdout, 'abc');
+    assert.equal((await s.run('true')).stdout, '');
+    assert.equal((await s.run('printf "a\\n\\n"')).stdout, 'a\n\n');
+  });
+  test('quotes, heredocs, newlines and dollar signs arrive unchanged', async () => {
+    const s = mk();
+    const cmd = `cat <<'EOF'\nline "one" 'two' $HOME \`x\`\nEOF`;
+    assert.equal((await s.run(cmd)).stdout, `line "one" 'two' $HOME \`x\`\n`);
+  });
+  test('output that looks like a marker cannot end a command early', async () => {
+    const s = mk();
+    const r = await s.run(`printf '\\n__SLM_deadbeefdeadbeef__ 0\\nafter\\n'; echo done`);
+    assert.match(r.stdout, /after\ndone\n$/);
+    assert.equal(r.code, 0);
+  });
+  test('a megabyte of output arrives complete', async () => {
+    const s = mk();
+    const r = await s.run('head -c 1000000 /dev/zero | tr "\\0" x');
+    assert.equal(r.stdout.length, 1_000_000);
+  });
+  test('multi-byte characters split across chunks stay intact', async () => {
+    const s = mk();
+    const r = await s.run(`head -c 400000 /dev/zero | tr '\\0' 'x' | sed 's/x/é€😀/g'`);
+    assert.equal(r.stdout.replace(/\n$/, ''), 'é€😀'.repeat(400000));
+  });
+  test('large output is read in linear time (32 MB under 5 s)', async () => {
+    const s = mk();
+    const a = Date.now();
+    const r = await s.run('head -c 32000000 /dev/zero | tr "\\0" x', { maxBuffer: 40_000_000 });
+    assert.equal(r.stdout.length, 32_000_000);
+    assert.ok(Date.now() - a < 5000, `took ${Date.now() - a} ms`);
+  });
+  test('input is delivered on stdin', async () => {
+    const s = mk();
+    assert.equal((await s.run('cat', { input: 'héllo\nwörld' })).stdout, 'héllo\nwörld');
+  });
+  test('a command that reads stdin without input cannot swallow the next frame', async () => {
+    const s = mk();
+    assert.equal((await s.run('cat; echo after')).stdout, 'after\n');
+    assert.equal((await s.run('echo next')).stdout, 'next\n');
+  });
+});
+
+describe('isolation and order', () => {
+  test('cd and variables do not leak into the next command', async () => {
+    const s = mk();
+    await s.run('cd /; export LEAK=1; X=2');
+    const r = await s.run('echo "$PWD|${LEAK:-unset}|${X:-unset}"');
+    assert.notEqual(r.stdout.trim().split('|')[0], '/');
+    assert.match(r.stdout, /\|unset\|unset/);
+  });
+  test('concurrent calls are answered in order, each with its own output', async () => {
+    const s = mk();
+    const rs = await Promise.all(Array.from({ length: 25 }, (_, i) => s.run(`echo n${i}`)));
+    assert.deepEqual(rs.map(r => r.stdout.trim()), Array.from({ length: 25 }, (_, i) => `n${i}`));
+    assert.equal(s.stats.spawns, 1);
+  });
+  test('exec() throws with status and stderr, and returns trimmed stdout on success', async () => {
+    const s = mk();
+    assert.equal(await s.exec('echo hi; echo'), 'hi');
+    await assert.rejects(s.exec('echo bad >&2; exit 7'), (e) => e.status === 7 && /bad/.test(e.stderr) && /STDERR: bad/.test(e.message));
+  });
+});
+
+describe('failure modes', () => {
+  test('a command past its timeout rejects with ETIMEDOUT, the shell is replaced, the next call works', async () => {
+    const s = mk();
+    await s.run('true');
+    await assert.rejects(s.run('sleep 5', { timeoutMs: 300 }), (e) => e instanceof ShellError && e.timedOut && e.code === 'ETIMEDOUT');
+    assert.equal(s.stats.timeouts, 1);
+    assert.equal((await s.run('echo again')).stdout, 'again\n');
+    assert.equal(s.stats.spawns, 2);
+  });
+  test('the guard runs before every spawn and a refusal never spawns', async () => {
+    let spawned = 0;
+    const s = new RemoteShell({ spawn: () => { spawned++; return bash()(); }, guard: () => { throw new Error('master dead'); } });
+    live.add(s);
+    await assert.rejects(s.run('true'), /master dead/);
+    assert.equal(spawned, 0);
+  });
+  test('a transport that dies at startup fails the call with a dead ShellError and its stderr', async () => {
+    const s = new RemoteShell({ spawn: () => spawn('bash', ['-c', 'echo "Permission denied" >&2; exit 255'], { stdio: ['pipe', 'pipe', 'pipe'] }) });
+    live.add(s);
+    await assert.rejects(s.run('true'), (e) => e.dead && e.status === 255 && /Permission denied/.test(e.stderr));
+  });
+  test('the shell dying mid-command fails that call at once; the next call starts a new shell', async () => {
+    const s = mk();
+    await s.run('true');
+    const p = s.run('kill -9 $PPID; sleep 2', { timeoutMs: 10_000 });
+    await assert.rejects(p, (e) => e.dead);
+    assert.equal((await s.run('echo back')).stdout, 'back\n');
+    assert.equal(s.stats.spawns, 2);
+  });
+  test('banner and rc noise before the shell is ready is dropped', async () => {
+    const s = mk({ pre: 'echo "I UNDERSTAND AND CONSENT"; echo "mkdir: noise" >&2; ' });
+    const r = await s.run('echo clean');
+    assert.deepEqual([r.stdout, r.stderr], ['clean\n', '']);
+  });
+  test('the shell closes after idleMs and the next call reopens it', async () => {
+    const s = mk({ idleMs: 80 });
+    await s.run('true');
+    assert.equal(s.alive, true);
+    await new Promise(r => setTimeout(r, 400));
+    assert.equal(s.alive, false);
+    assert.equal((await s.run('echo up')).stdout, 'up\n');
+    assert.equal(s.stats.spawns, 2);
+  });
+  test('output over maxBuffer rejects and replaces the shell', async () => {
+    const s = mk();
+    await assert.rejects(s.run('head -c 3000000 /dev/zero | tr "\\0" x', { maxBuffer: 100_000 }), (e) => e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && /maxBuffer/.test(e.message));
+    assert.equal((await s.run('echo ok')).stdout, 'ok\n');
+  });
+  test('an oversized command is refused with a clear message', async () => {
+    const s = mk();
+    await assert.rejects(s.run('echo ' + 'x'.repeat(120_000)), /pass large data as input/);
+  });
+});

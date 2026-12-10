@@ -6,7 +6,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { execSync, execFileSync, spawnSync, execFile as execFileCb } from 'child_process';
+import { execSync, execFileSync, spawnSync, spawn as spawnChild, execFile as execFileCb } from 'child_process';
+import { RemoteShell } from './lib/remote-shell.mjs';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, renameSync, rmdirSync, rmSync, statSync } from 'fs';
 import { join, dirname } from 'path';
 import { randomBytes } from 'crypto';
@@ -1090,9 +1091,11 @@ async function pollOnce() {
     try {
       const escaped = `sacct -j ${jobIds} --format=JobID%-20,State -P -n`.replace(/'/g, "'\"'\"'");
       // Large arrays (10k tasks × step rows) exceed Node's default buffer.
-      const { stdout } = await execFileAsync('ssh', [...sshBaseArgs(mode, host), host, `bash --login -c '${escaped}'`], {
-        timeout: 15000, encoding: 'utf8', maxBuffer: SACCT_MAX_BUFFER,
-      });
+      const { stdout } = SHELL_MODE === 'persistent'
+        ? { stdout: await shellFor(host).exec(`sacct -j ${jobIds} --format=JobID%-20,State -P -n`, { timeoutMs: 15000, maxBuffer: SACCT_MAX_BUFFER }) }
+        : await execFileAsync('ssh', [...sshBaseArgs(mode, host), host, `bash --login -c '${escaped}'`], {
+          timeout: 15000, encoding: 'utf8', maxBuffer: SACCT_MAX_BUFFER,
+        });
       // Normalize "12345.batch" / "12345_7" / "12345_[8-10]" / "12345+1" to
       // the base id and collect every task/component state under it.
       for (const [baseId, units] of aggregateSacctRows(stdout)) stateMap.set(`${host}|${baseId}`, units);
@@ -1385,7 +1388,42 @@ function masterDeadMessage(host) {
     `in a terminal once, then retry this tool.`;
 }
 
-function sshExec(cmd, timeout = TIMEOUT, { maxBuffer = 5 * 1024 * 1024 } = {}) {
+// ---- Persistent remote shell (HPC_SHELL=persistent) -------------------------------------------------------------
+// One long-lived `bash -s` per host behind one ssh channel (lib/remote-shell.mjs). A remote command then costs one round
+// trip (~10 ms) instead of a login-shell start (~1.7-2.9 s on a login node with a conda init in ~/.bashrc), and calls
+// are async, so they no longer block the event loop. 'legacy' keeps the upstream behaviour (one `ssh host bash --login -c`
+// per command, synchronous) is kept as HPC_SHELL=legacy. Commands that need a login shell (functions like `module`) pass { login: true }.
+const SHELL_MODE = String(process.env.HPC_SHELL || 'persistent').toLowerCase() === 'legacy' ? 'legacy' : 'persistent';
+const remoteShells = new Map();
+const shellMode = new Map(); // host → last probeMaster state, read by the spawn that follows its guard
+function shellFor(host) {
+  let s = remoteShells.get(host);
+  if (!s) {
+    s = new RemoteShell({
+      // Same fail-fast as the legacy path: a dead master never triggers a reconnect (a doomed Duo-less auth).
+      guard: () => {
+        const mode = probeMaster(host).state;
+        if (mode === 'dead') throw new Error(masterDeadMessage(host));
+        shellMode.set(host, mode);
+      },
+      spawn: () => spawnChild('ssh', [...sshBaseArgs(shellMode.get(host) ?? 'alive', host), '-T', host, 'bash --noprofile --norc -s'], { stdio: ['pipe', 'pipe', 'pipe'] }),
+      log: logDebug,
+      idleMs: Number(process.env.HPC_SHELL_IDLE_MS) > 0 ? Number(process.env.HPC_SHELL_IDLE_MS) : 600_000,
+    });
+    remoteShells.set(host, s);
+  }
+  return s;
+}
+function closeRemoteShells() { for (const s of remoteShells.values()) s.close(); remoteShells.clear(); }
+process.on('exit', closeRemoteShells);
+
+// Run one remote command; async in both modes. `login: true` forces the legacy login-shell path.
+async function sshExec(cmd, timeout = TIMEOUT, { maxBuffer = 5 * 1024 * 1024, login = false } = {}) {
+  if (SHELL_MODE === 'persistent' && !login) return shellFor(SSH_HOST).exec(cmd, { timeoutMs: timeout, maxBuffer });
+  return sshExecLegacy(cmd, timeout, { maxBuffer });
+}
+
+function sshExecLegacy(cmd, timeout = TIMEOUT, { maxBuffer = 5 * 1024 * 1024 } = {}) {
   // Use login shell so /etc/profile.d/ (SLURM PATH etc.) is sourced
   // execFileSync bypasses local shell — the entire remote command is passed
   // as one SSH argument, so 'bash -c' correctly receives the full string.
@@ -1548,7 +1586,7 @@ server.tool('ssh_exec', 'Execute a command on HPC via SSH', {
   const blocked = guardCommand(args.command);
   if (blocked) return { content: [{ type: 'text', text: blocked }], isError: true };
   try {
-    const out = sshExec(args.command, args.timeout);
+    const out = await sshExec(args.command, args.timeout, { login: true }); // generic commands keep the login-shell environment
     // A manual call just proved the cluster reachable: end the poller's
     // backoff for it (up to 10 min) so watches resume on the next cycle.
     noteHostSuccess(SSH_HOST);
@@ -1608,7 +1646,7 @@ server.tool('ssh_read_file', 'Read a file from HPC. Use this instead of ssh_exec
     let cmd = `cat '${args.path.replace(/'/g, "'\"'\"'")}'`;
     if (args.tail) cmd = `tail -n ${args.tail} '${args.path.replace(/'/g, "'\"'\"'")}'`;
     if (args.head) cmd = `head -n ${args.head} '${args.path.replace(/'/g, "'\"'\"'")}'`;
-    const out = sshExec(cmd, 15000);
+    const out = await sshExec(cmd, 15000);
     return { content: [{ type: 'text', text: out || '(empty file)' }] };
   } catch (e) {
     return { content: [{ type: 'text', text: `Read failed: ${String(e?.message ?? e)}` }], isError: true };
@@ -1705,11 +1743,11 @@ server.tool('slurm_status', 'Check SLURM job status (squeue + sacct). For array 
       // A failure shows the remote stderr only: the raw exec error starts
       // with the whole ssh command line (ControlPath and all), which buried
       // the one useful line ("slurm_load_jobs error: Invalid job id specified").
-      const run = (cmd) => {
-        try { return { ok: true, text: sshExec(cmd, 15000) }; } catch (e) { return { ok: false, text: briefSshError(e) }; }
+      const run = async (cmd) => {
+        try { return { ok: true, text: await sshExec(cmd, 15000) }; } catch (e) { return { ok: false, text: briefSshError(e) }; }
       };
-      const squeue = run(`squeue -j '${jid}'`);
-      const sacct = run(`sacct -j '${jid}'`);
+      const squeue = await run(`squeue -j '${jid}'`);
+      const sacct = await run(`sacct -j '${jid}'`);
       const squeueFailure = /invalid job id/i.test(squeue.text)
         ? `(squeue: ${squeue.text} — job left the queue; sacct below)`
         : `(squeue failed: ${squeue.text})`;
@@ -1723,7 +1761,7 @@ server.tool('slurm_status', 'Check SLURM job status (squeue + sacct). For array 
       if (!squeue.ok && !sacct.ok) return { content: [{ type: 'text', text: `Error: ${text}` }], isError: true };
       return { content: [{ type: 'text', text }] };
     }
-    const out = sshExec(`squeue -u ${shq(SSH_USER)}`, 15000);
+    const out = await sshExec(`squeue -u ${shq(SSH_USER)}`, 15000);
     return { content: [{ type: 'text', text: out || '(no jobs)' }] };
   } catch (e) {
     return { content: [{ type: 'text', text: `Error: ${String(e?.message ?? e)}` }], isError: true };
@@ -1768,12 +1806,12 @@ function sacctSinceDate(days, now = Date.now()) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-function queryResourceHistory(jobNamePattern, limit = 5) {
+async function queryResourceHistory(jobNamePattern, limit = 5) {
   const safe = String(jobNamePattern).replace(/[^a-zA-Z0-9._-]/g, '');
   if (!safe) return { status: 'empty', text: '' };
   let ids;
   try {
-    const list = sshExec(
+    const list = await sshExec(
       `sacct -u ${shq(SSH_USER)} -X -S ${sacctSinceDate(7)} -o JobID,JobName%-64,State -P -n`,
       15000
     );
@@ -1789,7 +1827,7 @@ function queryResourceHistory(jobNamePattern, limit = 5) {
   }
   if (!ids.length) return { status: 'empty', text: '' };
   try {
-    const text = sshExec(`sacct -j ${ids.join(',')} -o JobID%-20,JobName%-20,Elapsed,MaxRSS,ReqMem,State -P -n`, 15000, { maxBuffer: SACCT_MAX_BUFFER });
+    const text = await sshExec(`sacct -j ${ids.join(',')} -o JobID%-20,JobName%-20,Elapsed,MaxRSS,ReqMem,State -P -n`, 15000, { maxBuffer: SACCT_MAX_BUFFER });
     return text.trim() ? { status: 'ok', text } : { status: 'empty', text: '' };
   } catch (err) {
     return { status: 'error', text: '', reason: (err?.code === 'ENOBUFS' ? describeExecError(err, SACCT_MAX_BUFFER) : firstLine(err)) };
@@ -1895,12 +1933,12 @@ function checkResourceWaste(requestedMem, requestedTime, hist) {
 // Returns { status: 'disabled' | 'ok' | 'empty' | 'error', text, reason }.
 // grep exits 1 on "no match" (→ empty) and 2 on a real error such as a
 // missing file (→ error, with grep's stderr as the reason).
-function queryResourceLog(pattern) {
+async function queryResourceLog(pattern) {
   if (!RESOURCE_LOG_PATH) return { status: 'disabled', text: '' };
   const safe = String(pattern).replace(/[^a-zA-Z0-9._-]/g, '');
   if (!safe) return { status: 'empty', text: '' };
   try {
-    const text = sshExec(`grep -iF -e ${safe} ${RESOURCE_LOG_PATH}; test $? -le 1`, 10000);
+    const text = await sshExec(`grep -iF -e ${safe} ${RESOURCE_LOG_PATH}; test $? -le 1`, 10000);
     return text.trim() ? { status: 'ok', text } : { status: 'empty', text: '' };
   } catch (err) {
     return { status: 'error', text: '', reason: firstLine(err) };
@@ -1914,11 +1952,11 @@ server.tool('resource_check', 'Check actual resource usage of past jobs (MUST ca
     const sections = [];
 
     // Source 1: sacct (SLURM accounting)
-    const sacct = queryResourceHistory(args.job_name);
+    const sacct = await queryResourceHistory(args.job_name);
     const hist = sacct.status === 'ok' ? parseResourceHistory(sacct.text) : null;
 
     // Source 2: external resource log (optional, set HPC_RESOURCE_LOG env var)
-    const log = queryResourceLog(args.job_name);
+    const log = await queryResourceLog(args.job_name);
 
     // "Run a benchmark" only when both sources answered and found nothing —
     // an ssh/sacct failure is reported as such, not as missing history.
@@ -1982,15 +2020,15 @@ function parsePartitionLines(text) {
   return found;
 }
 
-function loadPartitionLimitsForHost() {
-  const found = parsePartitionLines(sshExec('scontrol show partition -o', 15000));
+async function loadPartitionLimitsForHost() {
+  const found = parsePartitionLines(await sshExec('scontrol show partition -o', 15000));
   const qosNames = [...new Set(found.map(p => p.qos).filter(Boolean))];
   // Why a separate try: sacctmgr can fail (slurmdbd down, restricted to
   // admins) while scontrol worked — keep the partition MaxTime we already have.
   let q = null;
   if (qosNames.length) {
     try {
-      q = sshExec(`sacctmgr show qos where name=${qosNames.join(',')} -P -n format=Name,MaxJobsPU,MaxSubmitPU,MaxTRESPU,MaxWall`, 15000);
+      q = await sshExec(`sacctmgr show qos where name=${qosNames.join(',')} -P -n format=Name,MaxJobsPU,MaxSubmitPU,MaxTRESPU,MaxWall`, 15000);
     } catch (err) {
       logDebug(`sacctmgr QoS query failed: ${String(err?.message ?? err)}`);
       for (const p of found) p.qosUnavailable = true;
@@ -2020,11 +2058,11 @@ function loadPartitionLimitsForHost() {
 }
 
 /** Limits for one partition on the active host, or null on any failure. */
-function getPartitionLimits(partition) {
+async function getPartitionLimits(partition) {
   const key = `${SSH_HOST}|${partition}`;
   if (partitionLimitsCache.has(key)) return partitionLimitsCache.get(key);
   try {
-    loadPartitionLimitsForHost();
+    await loadPartitionLimitsForHost();
   } catch (err) {
     // Never block a submission on a limits lookup; failures are not cached.
     logDebug(`getPartitionLimits(${partition}) failed: ${String(err?.message ?? err)}`);
@@ -2034,15 +2072,15 @@ function getPartitionLimits(partition) {
 }
 
 // Hints only — never blocks the submission (the scheduler is the authority).
-function partitionLimitHints(args, timeSec) {
-  const lim = getPartitionLimits(args.partition);
+async function partitionLimitHints(args, timeSec) {
+  const lim = await getPartitionLimits(args.partition);
   if (!lim) return '';
   const hints = [];
   if (lim.maxJobsPU != null && lim.maxJobsPU <= 2) {
     let busy = !!args.array;
     if (!busy) {
       try {
-        busy = parseInt(sshExec(`squeue -u ${shq(SSH_USER)} -p ${args.partition} -h | wc -l`, 10000), 10) > 0;
+        busy = parseInt(await sshExec(`squeue -u ${shq(SSH_USER)} -p ${args.partition} -h | wc -l`, 10000), 10) > 0;
       } catch { /* unknown — stay quiet */ }
     }
     if (busy) {
@@ -2157,7 +2195,7 @@ server.tool('slurm_submit',
   // Auto-check resource history before submitting
   let resourceInfo = '';
   try {
-    const rh = queryResourceHistory(args.job_name);
+    const rh = await queryResourceHistory(args.job_name);
     const hist = rh.status === 'ok' ? parseResourceHistory(rh.text) : null;
     if (rh.status === 'ok' || rh.status === 'empty') sacctUnavailable.delete(SSH_HOST); // sacct answered → accounting is working (empty history is still an answer)
     if (hist) {
@@ -2250,10 +2288,10 @@ server.tool('slurm_submit',
   // Computed before sbatch so the "other jobs in this partition" count does
   // not include the job we are about to submit.
   let limitHints = '';
-  try { limitHints = partitionLimitHints(args, timeSec); } catch { /* hints are best-effort */ }
+  try { limitHints = await partitionLimitHints(args, timeSec); } catch { /* hints are best-effort */ }
   try {
     // Values are whitelisted above (no quotes), so single-quoting is safe.
-    const out = sshExec(`mkdir -p '${mkdirTarget}' && cat <<'${eof}' | sbatch\n${sbatch}\n${eof}`, 60000);
+    const out = await sshExec(`mkdir -p '${mkdirTarget}' && cat <<'${eof}' | sbatch\n${sbatch}\n${eof}`, 60000);
 
     // Register SLURM watch for automatic monitoring
     const jobMatch = out.match(/Submitted batch job (\d+)/);
@@ -2288,7 +2326,7 @@ server.tool('slurm_cancel', 'Cancel a SLURM job, a single array task, or a range
 }, async (args) => {
   try {
     const jid = validateJobId(args.job_id);
-    const out = sshExec(`scancel '${jid}' && echo "Job ${jid} cancelled"`);
+    const out = await sshExec(`scancel '${jid}' && echo "Job ${jid} cancelled"`);
     // Only a whole-job cancel ends the watch; cancelling some array tasks
     // leaves the rest running and the watch reports them when all finish.
     // Scoped to the active cluster: the same id may exist on another one.
@@ -2325,8 +2363,8 @@ server.tool('slurm_logs', 'Read SLURM job output log. For array jobs pass one ta
     // A path is usable only if it is concrete: sacct may return the raw
     // --output pattern with %j/%A/%a placeholders unexpanded.
     const usable = isUsableLogPath;
-    const exists = (p) => {
-      try { return sshExec(`ls '${p}' 2>/dev/null | head -1`, 10000).trim() || ''; } catch { return ''; }
+    const exists = async (p) => {
+      try { return (await sshExec(`ls '${p}' 2>/dev/null | head -1`, 10000)).trim() || ''; } catch { return ''; }
     };
     let stdoutPath = '';
     let expected = '';
@@ -2340,26 +2378,26 @@ server.tool('slurm_logs', 'Read SLURM job output log. For array jobs pass one ta
       const remembered = lookupOutputPattern(jid);
       const p = remembered ? expandLogPattern(remembered, jid) : null;
       if (p) {
-        stdoutPath = exists(p);
+        stdoutPath = await exists(p);
         if (!stdoutPath) expected = p;
       }
     }
     let sacctPath = '';
     if (!stdoutPath) {
-      sacctPath = sshExec(`sacct -j '${jid}' --format=StdOut%-200 -P -n | head -1`, 10000).trim();
+      sacctPath = (await sshExec(`sacct -j '${jid}' --format=StdOut%-200 -P -n | head -1`, 10000)).trim();
       if (usable(sacctPath)) stdoutPath = sacctPath;
     }
     if (!stdoutPath) {
       try {
         // An array base id prints one record (one StdOut=) per task: use the
         // first; a multi-line value would otherwise trip UNSAFE_PATH ("\n").
-        const p = parseScontrolStdOut(sshExec(`scontrol show job -o '${jid}' 2>/dev/null`, 10000))[0] || '';
+        const p = parseScontrolStdOut(await sshExec(`scontrol show job -o '${jid}' 2>/dev/null`, 10000))[0] || '';
         if (usable(p)) stdoutPath = p; // scontrol expands the placeholders
       } catch { /* job no longer known to slurmctld */ }
     }
     if (!stdoutPath && sacctPath.includes('%')) {
       const p = expandLogPattern(sacctPath, jid);
-      if (p) stdoutPath = exists(p);
+      if (p) stdoutPath = await exists(p);
     }
     if (!stdoutPath) {
       const wd = loadWorkdir();
@@ -2369,7 +2407,7 @@ server.tool('slurm_logs', 'Read SLURM job output log. For array jobs pass one ta
         const names = [`slurm_${jid}.out`, `slurm-${jid}.out`];
         const candidates = names.flatMap(n => [`${wd}/results/logs/${n}`, `${wd}/logs/${n}`, `${wd}/${n}`]);
         try {
-          stdoutPath = sshExec(`ls ${candidates.map(c => `'${c}'`).join(' ')} 2>/dev/null | head -1`, 10000).trim();
+          stdoutPath = (await sshExec(`ls ${candidates.map(c => `'${c}'`).join(' ')} 2>/dev/null | head -1`, 10000)).trim();
         } catch { stdoutPath = ''; }
       }
     }
@@ -2382,7 +2420,7 @@ server.tool('slurm_logs', 'Read SLURM job output log. For array jobs pass one ta
     }
     const quoted = `'${stdoutPath.replace(/'/g, "'\\''")}'`;
     const cmd = args.lines === 0 ? `cat ${quoted}` : `tail -n ${args.lines} ${quoted}`;
-    const out = sshExec(cmd, 15000);
+    const out = await sshExec(cmd, 15000);
     return { content: [{ type: 'text', text: out || '(empty log)' }] };
   } catch (e) {
     return { content: [{ type: 'text', text: `Log read failed: ${String(e?.message ?? e)}` }], isError: true };
@@ -2440,7 +2478,7 @@ server.tool('slurm_submit_file', 'Submit an existing .slurm/.sh script file on H
     if (UNSAFE_PATH.test(args.path)) {
       return { content: [{ type: 'text', text: 'Path contains unsafe characters' }], isError: true };
     }
-    const out = sshExec(`sbatch '${args.path.replace(/'/g, "'\\''")}'`, 60000);
+    const out = await sshExec(`sbatch '${args.path.replace(/'/g, "'\\''")}'`, 60000);
 
     // Register watch if job submitted
     const jobMatch = out.match(/Submitted batch job (\d+)/);
@@ -2454,7 +2492,7 @@ server.tool('slurm_submit_file', 'Submit an existing .slurm/.sh script file on H
       // the job is queued already, a failed read only loses the log hint.
       let outputPattern = null;
       try {
-        const header = sshExec(`head -n ${SCRIPT_HEADER_LINES} '${args.path.replace(/'/g, "'\\''")}'`, 10000);
+        const header = await sshExec(`head -n ${SCRIPT_HEADER_LINES} '${args.path.replace(/'/g, "'\\''")}'`, 10000);
         outputPattern = outputPatternFromScript(header, { scriptPath: args.path });
       } catch (err) { logDebug(`submit_file: reading #SBATCH header of ${args.path} failed: ${err.message}`); }
       if (outputPattern) rememberOutputPattern(jobId, outputPattern);
@@ -2479,9 +2517,9 @@ const LIMITS_TITLE = 'Per-user limits (partition QoS only; association/job QoS n
 
 server.tool('cluster_info', 'Get HPC cluster partitions, queue load, your jobs, and per-user partition limits (MaxTime / MaxJobsPU / MaxTRESPU) — check before choosing a partition for parallel work', {}, async () => {
   try {
-    const host = sshExec('hostname', 10000);
-    const partitions = sshExec('sinfo -s', 15000);
-    const jobs = sshExec(`squeue -u ${shq(SSH_USER)}`, 15000);
+    const host = await sshExec('hostname', 10000);
+    const partitions = await sshExec('sinfo -s', 15000);
+    const jobs = await sshExec(`squeue -u ${shq(SSH_USER)}`, 15000);
     const out = [
       '=== Host ===',
       host || '(unknown)',
@@ -2496,8 +2534,8 @@ server.tool('cluster_info', 'Get HPC cluster partitions, queue load, your jobs, 
     // Queue wait estimation
     let queueInfo = '';
     try {
-      const pending = sshExec(`squeue -t PENDING -h | wc -l`, 10000).trim();
-      const running = sshExec(`squeue -t RUNNING -h | wc -l`, 10000).trim();
+      const pending = (await sshExec(`squeue -t PENDING -h | wc -l`, 10000)).trim();
+      const running = (await sshExec(`squeue -t RUNNING -h | wc -l`, 10000)).trim();
       queueInfo = `\n=== Queue Estimate ===\nRunning: ${running} jobs\nPending: ${pending} jobs`;
       if (parseInt(pending) > 50) queueInfo += '\n⚠️ High queue load — expect longer wait times';
     } catch { /* non-fatal */ }
@@ -2506,7 +2544,7 @@ server.tool('cluster_info', 'Get HPC cluster partitions, queue load, your jobs, 
     // sinfo does not show them.
     let limitsInfo = '';
     try {
-      const all = loadPartitionLimitsForHost();
+      const all = await loadPartitionLimitsForHost();
       const rows = all.map(p =>
         p.qosUnavailable
         ? `${p.partition}: MaxTime=${p.maxTime ?? 'n/a'} (QoS limits unavailable)`
@@ -2589,7 +2627,7 @@ server.tool('resource_report', 'Summarize resource usage over a time period', {
   format: z.enum(['text', 'csv']).optional().default('text'),
 }, async (args) => {
   try {
-    const raw = sshExec(
+    const raw = await sshExec(
       `sacct -u ${shq(SSH_USER)} --format=JobID%-20,JobName%-30,Partition,Elapsed,MaxRSS,ReqMem,ReqTRES,State -P -S ${sacctSinceDate(args.days)} -n`,
       20000
     );

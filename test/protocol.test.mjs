@@ -13,6 +13,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const FAKE_BIN = join(ROOT, 'test', 'fake-bin');
+// By default this suite runs against the persistent remote shell; HPC_SHELL=legacy runs it against the per-command ssh path (lib/remote-shell.mjs): the ssh argument shape
+// differs (`-T host bash --noprofile --norc -s`, one spawn, commands framed on stdin) but every behaviour must be the same.
+const PERSISTENT = process.env.HPC_SHELL !== 'legacy';
+const hostArgs = (h = 'fake') => (PERSISTENT ? ['-T', h] : [h]);
 const children = new Set();
 const killAll = () => { for (const c of children) { try { c.kill('SIGKILL'); } catch { /* gone */ } } };
 process.on('exit', killAll);
@@ -187,8 +191,12 @@ describe('normal scenario', async () => {
     const e = execs(s);
     assert.ok(e.length > 0);
     for (const x of e) {
-      assert.deepEqual(x.argv.slice(0, 7), [...cmOpts(), 'fake']);
-      assert.equal(x.wrapped, true, x.argv.at(-1));
+      // Legacy: every command is its own `ssh host bash --login -c`. Persistent: commands run in one `-T host bash --noprofile
+      // --norc -s` shell, except ssh_exec, which keeps the login-shell path on purpose (module, conda activate).
+      const ha = x.wrapped ? ['fake'] : ['-T', 'fake'];
+      assert.deepEqual(x.argv.slice(0, cmOpts().length + ha.length), [...cmOpts(), ...ha]);
+      assert.equal(x.wrapped || x.argv.at(-1) === 'bash --noprofile --norc -s', true, x.argv.at(-1));
+      if (!PERSISTENT) assert.equal(x.wrapped, true, x.argv.at(-1));
     }
   });
   test('slurm_submit rejects invalid parameters without touching ssh', async () => {
@@ -227,8 +235,10 @@ describe('normal scenario', async () => {
     }
     assert.ok(!/--array/.test(cmd));
     // The user's single quotes survive the ssh-level quoting.
-    const raw = execs(s).find(e => e.cmd === cmd).argv.at(-1);
-    assert.ok(raw.includes(`echo '"'"'hi there'"'"'`), 'single quotes escaped as \'"\'"\'');
+    if (!PERSISTENT) {
+      const raw = execs(s).find(e => e.cmd === cmd).argv.at(-1);
+      assert.ok(raw.includes(`echo '"'"'hi there'"'"'`), 'single quotes escaped as \'"\'"\'');
+    }
     const w = await s.call('slurm_watches');
     assert.match(w.text, /541806 \(train\)/);
   });
@@ -763,7 +773,7 @@ describe('env whitelists accept real-world values (R1)', () => {
       const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'p' });
       assert.equal(r.isError, false, r.text);
       assert.ok(submitCmd(s).includes('\n#SBATCH --partition=gpu.a100\n'));
-      assert.deepEqual(execs(s).at(-1).argv.slice(0, 7), [...cmOpts('u@fake'), 'u@fake']);
+      assert.deepEqual(execs(s).at(-1).argv.slice(0, cmOpts('u@fake').length + hostArgs('u@fake').length), [...cmOpts('u@fake'), ...hostArgs('u@fake')]);
     } finally { await s.stop(); }
   });
   test('HPC_USER with a backslash (DOMAIN\\user) survives the ssh quoting', async () => {
@@ -1020,7 +1030,8 @@ describe('ProxyCommand=false only in ControlMaster mode (C1)', () => {
       const calls = sshCalls(s);
       assert.ok(calls.length >= 4);
       for (const c of calls) {
-        assert.deepEqual(c.argv.slice(0, 3), ['-o', 'BatchMode=yes', 'fake'], JSON.stringify(c.argv));
+        const ha = /^bash --login -c /.test(c.argv.at(-1) || '') || c.kind === 'write' ? ['fake'] : hostArgs();
+        assert.deepEqual(c.argv.slice(0, 2 + ha.length), ['-o', 'BatchMode=yes', ...ha], JSON.stringify(c.argv));
         assert.ok(!c.argv.includes('ProxyCommand=false'));
       }
       assert.deepEqual(rsyncE(s), ['ssh -o BatchMode=yes']);

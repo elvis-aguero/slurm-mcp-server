@@ -22,8 +22,8 @@ const dir = join(out, 'package');
 
 test('tarball contains only the published files', () => {
   const files = info.files.map(f => f.path).sort();
-  assert.deepEqual(files, ['LICENSE', 'README.md', 'docs/GUIDE.md', 'docs/TOOLS.md', 'index.mjs', 'package.json']);
-  assert.deepEqual(pkg.files, ['index.mjs', 'docs/']);
+  assert.deepEqual(files, ['LICENSE', 'README.md', 'docs/GUIDE.md', 'docs/TOOLS.md', 'index.mjs', 'lib/remote-shell.mjs', 'package.json']);
+  assert.deepEqual(pkg.files, ['index.mjs', 'lib/', 'docs/']);
 });
 
 test('bin points at index.mjs, which has a node shebang and is executable', () => {

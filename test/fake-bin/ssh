@@ -37,7 +37,7 @@
 // Array state machine: sacct reports task 2 RUNNING until either the file named
 // by $FAKE_ARRAY_GATE exists (deterministic mode for tests) or, when no gate is
 // set, until the second sacct poll.
-const { appendFileSync, existsSync, readFileSync, writeFileSync, writeSync } = require('node:fs');
+const { appendFileSync, existsSync, readFileSync, writeFileSync, writeSync, readSync } = require('node:fs');
 
 const argv = process.argv.slice(2);
 // Host: `ssh -O check <host>` or `ssh [opts] <host> <command>`.
@@ -65,7 +65,11 @@ function writeAll(fd, str) {
     }
   }
 }
+// Persistent-shell mode (`ssh host 'bash --noprofile --norc -s'`): out() must not exit, it ends one command.
+class Done extends Error { constructor(text, code, err) { super('done'); this.text = text; this.code = code; this.err = err; } }
+let PERSIST = false;
 function out(text, code = 0, err = '') {
+  if (PERSIST) throw new Done(text, code, err);
   if (text) writeAll(1, text.endsWith('\n') ? text : text + '\n');
   if (err) process.stderr.write(err.endsWith('\n') ? err : err + '\n');
   process.exit(code);
@@ -98,7 +102,52 @@ if (oi >= 0) {
   out('', 0, 'Master running (pid=1)');
 }
 
-// --- Remote command: last argument ---
+// --- Persistent shell: `ssh [opts] host bash --noprofile --norc -s` (see lib/remote-shell.mjs) ---
+// FAKE_LOGIN_MS simulates the login-shell startup a real cluster pays per `ssh host cmd`: here once per shell.
+if ((argv[argv.length - 1] || '') === 'bash --noprofile --norc -s') persistentLoop();
+
+function persistentLoop() {
+  PERSIST = true;
+  const sleep = (ms) => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+  log({ kind: 'persistent-start' });
+  sleep(Number(process.env.FAKE_LOGIN_MS) || 0);
+  process.stderr.write('I UNDERSTAND AND CONSENT (banner)\nmkdir: cannot create directory (rc noise)\n');
+  const chunk = Buffer.alloc(65536);
+  let buf = '';
+  for (;;) {
+    let n;
+    try { n = readSync(0, chunk, 0, chunk.length, null); } catch (e) {
+      if (e.code === 'EAGAIN') { sleep(2); continue; }
+      if (e.code === 'EOF') break;
+      throw e;
+    }
+    if (n === 0) break;
+    buf += chunk.toString('utf8', 0, n);
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      if (line === 'echo __SLM_READY__') { writeAll(1, '__SLM_READY__\n'); continue; }
+      const m = line.match(/^__slm_run (\S+) (\S+) (\S+) (\d+)$/);
+      if (!m) continue; // preamble lines
+      const cmd = Buffer.from(m[1], 'base64').toString('utf8');
+      sleep(Number(process.env.FAKE_DELAY_MS) || 0);
+      log({ kind: 'exec', cmd, wrapped: false, persistent: true });
+      let res;
+      try { answer(cmd); res = { text: '', code: 0, err: '' }; } catch (e) {
+        if (!(e instanceof Done)) throw e;
+        res = { text: e.text || '', code: e.code, err: e.err || '' };
+      }
+      const t = res.text ? (res.text.endsWith('\n') ? res.text : res.text + '\n') : '';
+      const er = res.err ? (res.err.endsWith('\n') ? res.err : res.err + '\n') : '';
+      writeAll(2, `${er}\n${m[3]}\n`);
+      writeAll(1, `${t}\n${m[3]} ${res.code}\n`);
+    }
+  }
+  process.exit(0);
+}
+
+// --- Remote command (legacy: one ssh per command): last argument ---
+if (Number(process.env.FAKE_LOGIN_MS) > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_LOGIN_MS));
 if (Number(process.env.FAKE_DELAY_MS) > 0) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_DELAY_MS));
 }
@@ -117,6 +166,9 @@ if (w) {
 }
 log({ kind: 'exec', cmd, wrapped });
 
+answer(cmd);
+
+function answer(cmd) {
 const stateFile = LOG ? `${LOG}.array-calls` : null;
 const JOB_IDS = { normal: '541806', array: '541822', cancelled_by: '541900' };
 
@@ -249,4 +301,5 @@ if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
   out('a.txt\nb.txt');
 } else {
   out(''); // mkdir, cd, rm, ...: silent success
+}
 }
