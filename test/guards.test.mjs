@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadLimits, limitsForHost, normalizeLimits, checkRequest, arrayTaskCount, confinedPath, hasSbatchDirective, AGENT_DENIED_TOOLS } from '../lib/policy.mjs';
+import { loadLimits, limitsForHost, normalizeLimits, checkRequest, arrayTaskCount, confinedPath, hasSbatchDirective, gresGpuCount, AGENT_DENIED_TOOLS } from '../lib/policy.mjs';
 import { Ledger, baseJobId } from '../lib/ledger.mjs';
 import { wrapperLines, envLine, commentFor, parseComment, fingerprint, exitRecordPath } from '../lib/wrapper.mjs';
 import { parseResult, diagnose, buildResultCommand, secs } from '../lib/verdict.mjs';
@@ -31,6 +31,12 @@ describe('limits', () => {
     assert.deepEqual(checkRequest(noActive, ok, null), [], 'no active cap configured: usage is not needed');
   });
   test('an unreadable array spec cannot slip past an array/active cap', () => assert.match(checkRequest(lim, { ...ok, arrayTasks: null }, { jobs: 0, cpus: 0 }).join(), /array spec could not be read/));
+  test('max_active_gpus: GPUs per task x tasks plus the GPUs already running; gresGpuCount reads real squeue %b values', () => {
+    const l = normalizeLimits({ max_active_gpus: 4 }, { parseTime, parseMem });
+    assert.match(checkRequest(l, { ...ok, gpus: 1, arrayTasks: 3 }, { jobs: 0, cpus: 0, gpus: 2 }).join(), /2 active GPU\(s\) \+ 3 new \(1 per task x 3\) is over the cap 4/);
+    assert.deepEqual(checkRequest(l, { ...ok, gpus: 1, arrayTasks: 2 }, { jobs: 0, cpus: 0, gpus: 2 }), []);
+    assert.deepEqual(['gres/gpu:2', 'gpu:a100:4', 'gres/gpu=1', 'gres/gpu', 'N/A', '(null)', 'gres/gpu:nvidia_h100_80gb_hbm3_1g.10gb:1'].map(gresGpuCount), [2, 4, 1, 1, 0, 0, 1]);
+  });
   test('arrayTaskCount: ranges, lists, steps, throttle; garbage is null', () => {
     assert.deepEqual(['1-10', '1,3,5-7', '0-99:2', '1-100%5', '4'].map(arrayTaskCount), [10, 5, 50, 100, 1]);
     assert.deepEqual(['x', '5-1', '1-5:0', ''].map(arrayTaskCount), [null, null, null, null]);

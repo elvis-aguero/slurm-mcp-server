@@ -260,7 +260,7 @@ describe('normal scenario', async () => {
   });
   test('slurm_submit workdir conflict is blocked', async () => {
     const r = await s.call('slurm_submit', { script: 'cd /elsewhere && python x.py' });
-    assert.equal(r.isError, true); assert.match(r.text, /工作目录冲突/);
+    assert.equal(r.isError, true); assert.match(r.text, /Working-directory conflict/);
   });
   test('relative output_dir with a workdir: mkdir target and #SBATCH --output are the same absolute dir (BUG-1)', async () => {
     const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'rel', output_dir: 'logs' });
@@ -1083,16 +1083,16 @@ describe('workdir per cluster (C6)', () => {
     const s = await startServer({ env: { HPC_HOST: 'fake,other', SLURM_MCP_POLL_MS: '600000' } });
     try {
       assert.equal((await s.call('workdir_set', { path: '/home/u/on-fake' })).isError, false);
-      assert.match((await s.call('workdir_get')).text, /工作目录: \/home\/u\/on-fake/);
+      assert.match((await s.call('workdir_get')).text, /working directory: \/home\/u\/on-fake/);
       await s.call('cluster_switch', { host: 'other' });
       const g = await s.call('workdir_get');
       assert.doesNotMatch(g.text, /on-fake/);
-      assert.match(g.text, /未设置工作目录/);
+      assert.match(g.text, /has no working directory set/);
       await s.call('workdir_set', { path: '/home/u/on-other' });
       await s.call('slurm_submit', { script: 'echo hi', job_name: 'o' });
       assert.ok(submitCmd(s).includes("\ncd -- '/home/u/on-other' || exit 1\n"), submitCmd(s));
       await s.call('cluster_switch', { host: 'fake' });
-      assert.match((await s.call('workdir_get')).text, /工作目录: \/home\/u\/on-fake/);
+      assert.match((await s.call('workdir_get')).text, /working directory: \/home\/u\/on-fake/);
     } finally { await s.stop(); }
   });
   test('legacy workdir file without host belongs to the first cluster', async () => {
@@ -1101,12 +1101,12 @@ describe('workdir per cluster (C6)', () => {
       const tty = await s.tty();
       mkdirSync(join(s.home, '.claude', 'hpc-workdirs'), { recursive: true });
       writeFileSync(join(s.home, '.claude', 'hpc-workdirs', `${tty}.json`), JSON.stringify({ tty, workdir: '/home/u/legacy', setAt: 'x' }));
-      assert.match((await s.call('workdir_get')).text, /工作目录: \/home\/u\/legacy/);
+      assert.match((await s.call('workdir_get')).text, /working directory: \/home\/u\/legacy/);
       await s.call('cluster_switch', { host: 'other' });
       assert.doesNotMatch((await s.call('workdir_get')).text, /legacy/);
       await s.call('workdir_set', { path: '/home/u/o2' }); // keeps the legacy entry of "fake"
       await s.call('cluster_switch', { host: 'fake' });
-      assert.match((await s.call('workdir_get')).text, /工作目录: \/home\/u\/legacy/);
+      assert.match((await s.call('workdir_get')).text, /working directory: \/home\/u\/legacy/);
     } finally { await s.stop(); }
   });
 });
@@ -1555,7 +1555,7 @@ describe('slurm_logs remembers --output patterns (D1)', () => {
       const r = await s.call('slurm_logs', { job_id: '541806', lines: 0 });
       assert.equal(r.isError, false, r.text);
       assert.match(r.text, /epoch 2 loss 0\.5/);
-      assert.ok(execs(s).some(e => e.cmd === `cat '${LOGDIR}/slurm_541806.out'`), JSON.stringify(execs(s).map(e => e.cmd)));
+      assert.ok(execs(s).some(e => e.cmd === `tail -c 1048576 '${LOGDIR}/slurm_541806.out'`), JSON.stringify(execs(s).map(e => e.cmd)));
     } finally { await s.stop(); }
   });
   test('array task "541822_5": %A_%a expanded from the remembered pattern', async () => {
@@ -1594,7 +1594,7 @@ describe('slurm_logs remembers --output patterns (D1)', () => {
       const r = await s.call('slurm_logs', { job_id: '541806', path: '/users/u/other/run.log', lines: 0 });
       assert.equal(r.isError, false, r.text);
       assert.match(r.text, /epoch 2 loss 0\.5/);
-      assert.ok(execs(s).some(e => e.cmd === "cat '/users/u/other/run.log'"));
+      assert.ok(execs(s).some(e => e.cmd === "tail -c 1048576 '/users/u/other/run.log'"));
       assert.ok(!execs(s).some(e => /^sacct -j '541806' --format=StdOut/.test(e.cmd)), 'no lookup when path is given');
       for (const bad of ['/w/../etc/passwd', '/w/$(id).log', '']) {
         const b = await s.call('slurm_logs', { job_id: '541806', path: bad });
@@ -1675,7 +1675,8 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       assert.ok(at(/^echo "slurm-mcp: job=/) > at(/^module load x$/), 'environment line after the preamble');
       assert.match(r.text, /Request id: auto-[0-9a-f]{16} \(submitting again with it returns this job\)/);
       const led = readFileSync(join(s.home, '.claude', 'slurm-mcp-ledger.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-      assert.equal(led.length, 1); assert.equal(led[0].jobId, '541806'); assert.equal(led[0].tag, 'agent');
+      assert.deepEqual(led.map(r => r.status), ['submitting', 'submitted'], 'an intent is written before sbatch, resolved after it');
+      assert.equal(led[1].jobId, '541806'); assert.equal(led[1].tag, 'agent'); assert.equal(led[0].requestId, led[1].requestId);
     } finally { await s.stop(); }
   });
 
@@ -1735,7 +1736,9 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     const blind = await startServer({ env: mkEnv({ HPC_LIMITS: limits, FAKE_ACTIVE_FAIL: '1' }) });
     try {
       const r = await blind.call('slurm_submit', { script: 'echo hi', job_name: 'g6b' });
-      assert.equal(r.isError, true); assert.match(r.text, /could not be read.*refusing instead of guessing/);
+      assert.equal(r.isError, true); assert.match(r.text, /could not check whether this request is already queued/);
+      const forced = await blind.call('slurm_submit', { script: 'echo hi', job_name: 'g6c', force_new: true });
+      assert.equal(forced.isError, true); assert.match(forced.text, /could not be read.*refusing instead of guessing/, 'with the retry guard skipped, the cap itself still fails closed');
       assert.equal(sbatchExecs(blind).length, 0);
     } finally { await blind.stop(); }
   });
@@ -1763,7 +1766,7 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     const s = await startServer({ env });
     try {
       const names = (await s.rpc('tools/list', {})).result.tools.map(t => t.name);
-      for (const n of ['ssh_exec', 'ssh_interactive', 'terminal_start', 'terminal_read', 'terminal_send', 'terminal_exec', 'terminal_stop', 'slurm_submit_file']) assert.ok(!names.includes(n), `${n} must not be listed`);
+      for (const n of ['ssh_exec', 'ssh_interactive', 'terminal_start', 'terminal_read', 'terminal_send', 'terminal_exec', 'terminal_stop', 'slurm_submit_file', 'template_save']) assert.ok(!names.includes(n), `${n} must not be listed`);
       for (const n of ['slurm_submit', 'slurm_status', 'slurm_cancel', 'cluster_snapshot', 'job_result', 'sync_files', 'ssh_read_file']) assert.ok(names.includes(n), n);
     } finally { await s.stop(); }
   });
@@ -1876,5 +1879,147 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     } finally { await s.stop(); }
     const z = await startServer({ env: mkEnv({ HPC_SNAPSHOT_TTL_MS: '0' }) });
     try { await z.call('cluster_snapshot'); await z.call('cluster_snapshot'); assert.equal(calls(z), 2); } finally { await z.stop(); }
+  });
+});
+
+describe('review findings (adversarial review of the guards)', () => {
+  const ROOT_R = '/home/u/proj';
+  const mkEnv = (extra = {}) => ({ SLURM_MCP_POLL_MS: '600000', ...extra });
+  const sbatchExecs = (s) => execs(s).filter(e => /\| sbatch\b/.test(e.cmd));
+  const agentEnv = (extra = {}) => ({ env: mkEnv({ HPC_AGENT_MODE: '1', HPC_AGENT_ROOT: ROOT_R, HPC_AGENT_LOCAL_ROOT: mkdtempSync(join(tmpdir(), 'agent-local-')), ...extra }) });
+
+  test('F2: parallel submits with one request_id reach sbatch exactly once', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      const rs = await Promise.all([1, 2, 3, 4].map(() => s.call('slurm_submit', { script: 'echo hi', job_name: 'race', request_id: 'race1' })));
+      assert.equal(sbatchExecs(s).length, 1, 'one sbatch');
+      assert.equal(rs.filter(r => /Submitted batch job/.test(r.text)).length, 1);
+      assert.equal(rs.filter(r => /NOT SUBMITTED AGAIN: request race1 is already job 541806/.test(r.text)).length, 3);
+    } finally { await s.stop(); }
+  });
+
+  test('F2: a LOST answer is not retried blindly: the retry is refused, and a definitive sbatch error stays retryable', async () => {
+    const s = await startServer({ env: mkEnv({ FAKE_SBATCH_LOSE: '1' }) });
+    try {
+      const first = await s.call('slurm_submit', { script: 'echo hi', job_name: 'lost', request_id: 'lost1' });
+      assert.equal(first.isError, true); assert.match(first.text, /Outcome unknown.*SAME request_id \(lost1\)/);
+      assert.equal(sbatchExecs(s).length, 1);
+      const retry = await s.call('slurm_submit', { script: 'echo hi', job_name: 'lost', request_id: 'lost1' });
+      assert.equal(retry.isError, true); assert.match(retry.text, /its answer never arrived, and no active job carries that id/);
+      assert.equal(sbatchExecs(s).length, 1, 'no second sbatch');
+      const forced = await s.call('slurm_submit', { script: 'echo hi', job_name: 'lost', request_id: 'lost1', force_new: true });
+      assert.equal(sbatchExecs(s).length, 2, 'force_new overrides');
+      assert.equal(forced.isError, true);
+    } finally { await s.stop(); }
+    const f = await startServer({ scenario: 'sbatch_fail', env: mkEnv() });
+    try {
+      assert.equal((await f.call('slurm_submit', { script: 'echo hi', job_name: 'bad', request_id: 'bad1' })).isError, true);
+      const again = await f.call('slurm_submit', { script: 'echo hi', job_name: 'bad', request_id: 'bad1' });
+      assert.equal(sbatchExecs(f).length, 2, 'sbatch said no: that request created nothing, so a retry is allowed');
+      assert.doesNotMatch(again.text, /never arrived/);
+    } finally { await f.stop(); }
+  });
+
+  test('F2: reusing a request_id for a DIFFERENT request says so', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      await s.call('slurm_submit', { script: 'echo one', job_name: 'a', request_id: 'same' });
+      const r = await s.call('slurm_submit', { script: 'echo two', job_name: 'a', request_id: 'same', mem: '8G' });
+      assert.match(r.text, /used for a DIFFERENT request.*Use a new request_id/);
+      assert.equal(sbatchExecs(s).length, 1);
+    } finally { await s.stop(); }
+  });
+
+  test('F3: zero time and zero memory are refused (Slurm reads them as "unlimited")', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_time":"01:00:00","max_mem":"8G"}}' }) });
+    try {
+      for (const [k, v] of [['time', '0'], ['time', '0:0:0'], ['time', '0-0'], ['mem', '0'], ['mem', '0G']]) {
+        const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'z', [k]: v });
+        assert.equal(r.isError, true, `${k}=${v}`); assert.match(r.text, /must be greater than zero/, `${k}=${v}`);
+      }
+      assert.equal(sbatchExecs(s).length, 0);
+    } finally { await s.stop(); }
+  });
+
+  test('F4: HPC_LIMITS with no entry for a configured host (and no "*") stops the server at start', async () => {
+    const r = await runExpectingExit({ HPC_HOST: 'a,b', HPC_LIMITS: '{"a":{"max_cpus":4}}' });
+    assert.equal(r.code, 1); assert.match(r.stderr, /no entry for "b" and no "\*" default/);
+  });
+
+  test('F5: max_active_gpus counts GPUs per task x array tasks plus the GPUs already running', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_gpus":1,"max_active_gpus":4}}', FAKE_ACTIVE_JOBS: '700|RUNNING||2|gres/gpu:2' }) });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'g', gpus: 1, array: '1-3' });
+      assert.equal(r.isError, true); assert.match(r.text, /2 active GPU\(s\) \+ 3 new \(1 per task x 3\) is over the cap 4/);
+      assert.equal(sbatchExecs(s).length, 0);
+      assert.match((await s.call('slurm_submit', { script: 'echo hi', job_name: 'g2', gpus: 1, array: '1-2' })).text, /Submitted batch job/);
+    } finally { await s.stop(); }
+  });
+
+  test('F6: agent mode: slurm_logs refuses another job, and a log whose resolved path is outside the root', async () => {
+    const { env } = agentEnv({ FAKE_ACTIVE_JOBS: '777|RUNNING|;999|RUNNING|slurm-mcp:agent:rz', FAKE_STDOUT_PATH: '/home/u/other/secret.out' });
+    const s = await startServer({ env });
+    try {
+      const foreign = await s.call('slurm_logs', { job_id: '777' });
+      assert.equal(foreign.isError, true); assert.match(foreign.text, /was not submitted through this tool under the tag "agent"/);
+      const owned = await s.call('slurm_logs', { job_id: '999' });
+      assert.equal(owned.isError, true); assert.match(owned.text, /Log read refused: the log of job 999 is at \/home\/u\/other\/secret\.out.*outside/);
+      assert.equal(execs(s).some(e => /^tail .*secret\.out/.test(e.cmd)), false, 'the outside file was never read');
+      for (const bad of [1.5, -1, 1e21]) assert.equal((await s.call('slurm_logs', { job_id: '999', lines: bad })).isError, true, `lines ${bad}`);
+    } finally { await s.stop(); }
+  });
+
+  test('F7: agent mode: a symlink inside the root that points outside it is refused (read, write, sync, workdir_set)', async () => {
+    const { env } = agentEnv({ FAKE_REALPATH_MAP: `${ROOT_R}/link=/etc` });
+    const s = await startServer({ env });
+    try {
+      for (const call of [() => s.call('ssh_read_file', { path: `${ROOT_R}/link/passwd` }), () => s.call('ssh_write_file', { path: `${ROOT_R}/link/x`, content: 'x' }), () => s.call('workdir_set', { path: `${ROOT_R}/link` })]) {
+        const r = await call(); assert.equal(r.isError, true); assert.match(r.text, /resolves to \/etc.*a symlink leads out of the root/);
+      }
+      assert.equal((await s.call('ssh_read_file', { path: `${ROOT_R}/real/ok.txt` })).isError, false);
+    } finally { await s.stop(); }
+  });
+
+  test('F9: a site WITHOUT a sacct binary is reported as sacct unavailable, not as a working watch', async () => {
+    const s = await startServer({ scenario: 'sacct_missing', env: mkEnv() });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'ns' });
+      assert.match(r.text, /Submitted batch job 541806/);
+      assert.match(r.text, /sacct unavailable on this cluster — job watches cannot complete/);
+      assert.doesNotMatch(r.text, /Watch registered/);
+    } finally { await s.stop(); }
+  });
+
+  test('F13: HPC_SHELL_LOGIN=1 starts the persistent shell from a login shell', async () => {
+    if (process.env.HPC_SHELL === 'legacy') return;
+    const s = await startServer({ env: mkEnv({ HPC_SHELL_LOGIN: '1' }) });
+    try {
+      await s.call('slurm_status');
+      const start = s.logEntries().find(e => e.kind === 'persistent-start');
+      assert.equal(start.argv.at(-1), "bash --login -c 'exec bash --noprofile --norc -s'");
+    } finally { await s.stop(); }
+  });
+
+  test('F15: the retry guard and the active-usage caps share ONE squeue call, and a ledger hit queries nothing', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_active_jobs":50}}' }) });
+    try {
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'one', request_id: 'cnt1' });
+      const active = () => execs(s).filter(e => /^squeue -u .* -o '%i\|%T\|%C\|%b\|%k'$/.test(e.cmd)).length;
+      assert.equal(active(), 1);
+      const before = execs(s).length;
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'one', request_id: 'cnt1' });
+      assert.equal(execs(s).length, before, 'a ledger hit costs no remote command at all');
+    } finally { await s.stop(); }
+  });
+
+  test('low: a script over the size limit is refused with a usable message; template names are plain; lines are validated', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      const big = await s.call('slurm_submit', { script: 'echo ' + 'x'.repeat(95_000), job_name: 'big' });
+      assert.equal(big.isError, true); assert.match(big.text, /rendered script is \d+ bytes \(limit 90000\)\. Put the long part in a file/);
+      assert.equal((await s.call('template_save', { name: '../../x', partition: 'batch' })).isError, true);
+      assert.equal((await s.call('template_save', { name: 'ok-name', partition: 'batch' })).isError, false);
+      assert.equal((await s.call('slurm_logs', { job_id: '541806', lines: 1.5 })).isError, true);
+    } finally { await s.stop(); }
   });
 });

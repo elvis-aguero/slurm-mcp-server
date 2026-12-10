@@ -134,3 +134,77 @@ describe('failure modes', () => {
     await assert.rejects(s.run('echo ' + 'x'.repeat(120_000)), /pass large data as input/);
   });
 });
+
+// ---- found by the cold adversarial review (each of these was reproduced as a failing test before the fix) ----
+import { mkdtempSync, writeFileSync as wf, chmodSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const stubDir = (files) => { const d = mkdtempSync(join(tmpdir(), 'rs-stub-')); for (const [n, body] of Object.entries(files)) { wf(join(d, n), `#!/bin/bash\n${body}\n`); chmodSync(join(d, n), 0o755); } return d; };
+
+describe('review findings', () => {
+  test('F1: a remote whose base64 -d fails FAILS LOUDLY at startup, never "succeeds" with empty output', async () => {
+    const d = stubDir({ base64: 'exit 1' });
+    const s = mk({ pre: `export PATH=${d}:$PATH; ` });
+    await assert.rejects(s.run('echo hi'), (e) => e instanceof ShellError && e.dead && /base64/.test(e.message + e.stderr));
+  });
+  test('F1: if decoding fails for one command (after a good start) the command fails with a message, not empty success', async () => {
+    const d = stubDir({ base64: 'if [ -e "$0.broken" ]; then exit 1; fi; exec /usr/bin/base64 "$@"' });
+    const s = mk({ pre: `export PATH=${d}:$PATH; ` });
+    assert.equal((await s.run('echo ok')).stdout, 'ok\n');
+    wf(join(d, 'base64.broken'), '');
+    const r = await s.run('echo nope');
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /could not decode/);
+    assert.equal(r.stdout, '');
+  });
+  test('an empty command is refused before it reaches the shell', async () => {
+    const s = mk();
+    await assert.rejects(s.run('   '), /empty command/);
+  });
+  test('F8: a timeout must not fail the NEXT queued command', async () => {
+    const s = mk();
+    await s.run('true');
+    const a = s.run('sleep 3', { timeoutMs: 200 });
+    const b = s.run('sleep 1; echo B', { timeoutMs: 10_000 });
+    await assert.rejects(a, (e) => e.timedOut);
+    assert.equal((await b).stdout, 'B\n');
+  });
+  test('F8: an output overflow must not fail the NEXT queued command either', async () => {
+    const s = mk();
+    const a = s.run('head -c 3000000 /dev/zero | tr "\\0" x', { maxBuffer: 100_000 });
+    const b = s.run('echo B');
+    await assert.rejects(a, (e) => e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+    assert.equal((await b).stdout, 'B\n');
+  });
+  test('F10: stderr is bounded like stdout', async () => {
+    const s = mk();
+    const t0 = Date.now();
+    await assert.rejects(s.run('head -c 30000000 /dev/zero | tr "\\0" e >&2', { maxBuffer: 1_000_000 }), (e) => e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && /stderr/.test(e.message));
+    assert.ok(Date.now() - t0 < 10_000);
+  });
+  test('F11: without a remote `timeout`, a timed-out command is still killed on the remote side', async () => {
+    const s = mk();
+    await assert.rejects(s.run('sleep 31337', { timeoutMs: 400 }), (e) => e.timedOut);
+    await new Promise((r) => setTimeout(r, 3500));
+    let alive = '';
+    try { alive = execFileSync('pgrep', ['-f', 'sleep 31337'], { encoding: 'utf8' }); } catch { alive = ''; }
+    assert.equal(alive.trim(), '', 'the remote sleep must be gone');
+  });
+  test('F11: the watchdog does not change a normal command, and keeps stdin working', async () => {
+    const s = mk();
+    const r = await s.run('cat; echo done', { input: 'abc', timeoutMs: 5000 });
+    assert.equal(r.stdout, 'abcdone\n');
+  });
+  test('F12: a remote-side kill by `timeout` (exit 124) after the deadline is reported as a timeout', async () => {
+    const d = stubDir({ timeout: 'sleep 1.2; exit 124' });
+    const s = mk({ pre: `export PATH=${d}:$PATH; ` });
+    await assert.rejects(s.exec('squeue', { timeoutMs: 1000 }), (e) => e.timedOut && /timed out after 1 s/.test(e.message));
+  });
+  test('F12: a command that itself exits 124 quickly is just a failure, not a timeout', async () => {
+    const d = stubDir({ timeout: 'exit 124' });
+    const s = mk({ pre: `export PATH=${d}:$PATH; ` });
+    await assert.rejects(s.exec('foo', { timeoutMs: 30_000 }), (e) => !e.timedOut && e.status === 124);
+  });
+});

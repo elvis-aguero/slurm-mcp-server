@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed (fork: adversarial review round 1)
+- Persistent shell: a remote whose `base64 -d` fails now fails loudly at startup (was: empty "success"); a timed-out command no longer fails the next queued one;
+  stderr is bounded like stdout; without GNU `timeout` a pure-bash watchdog still kills a timed-out command on the remote; a remote kill is reported as a timeout.
+- Retry safety: parallel submits with one request_id reach sbatch once; an unresolved earlier attempt (answer lost) is refused, not retried blindly;
+  a reused request_id with a different request says so.
+- Caps: `--time=0` / `--mem=0` (Slurm: unlimited / all memory) are refused; a host with no limits entry stops the server at start; `max_active_gpus` added.
+- Agent mode: `slurm_logs` needs ownership and a confined resolved path; remote symlinks are resolved before read/write/sync/workdir_set; `template_save` is denied.
+- `sacct` missing (not just disabled) is reported as unavailable; `HPC_SHELL_LOGIN=1`; one squeue call shared by the retry guard and the caps; a ledger hit costs no remote call;
+  log reads are bounded; agent-facing messages are in English.
+
 ### Added (fork: guards against silent failures)
 - Retry safety: `request_id` / `force_new` on `slurm_submit`; every script gets `#SBATCH --comment=slurm-mcp:<tag>:<id>`; a retry after a lost answer finds the job
   (ledger, then the cluster) instead of submitting twice; if the check cannot run, nothing is submitted (`lib/ledger.mjs`, `lib/wrapper.mjs`).

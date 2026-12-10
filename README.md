@@ -20,8 +20,7 @@ A zero-dependency MCP server for SLURM HPC clusters. Single file, `npx`-ready.
 
 By default all remote commands share one long-lived shell per host (`HPC_SHELL=persistent`). On a typical login node a plain
 `ssh host cmd` costs 1-3 s because the user's shell startup files run for every command; here that cost is paid once, then a command
-takes one network round trip. Measured on a real login node (read-only tools): `slurm_status` 3.7 s -> 24 ms, `cluster_info`
-22.3 s -> 0.35 s. See `bench/` (`npm run bench`, `bench/live.mjs`) and `bench/results/`.
+takes one network round trip. Measured on one real login node (read-only tools, one session, 2 legacy runs vs 5 persistent): `slurm_status` 3.7 s -> 24 ms against upstream's `bash --login` path, and about 1.7 s -> 24 ms (~70x) against a bare `ssh host cmd` over a warm master. Treat these as indicative, not a benchmark suite. See `bench/` (`npm run bench`, `bench/live.mjs`) and `bench/results/`.
 
 - `HPC_SHELL=legacy` goes back to one `ssh host bash --login -c` per command.
 - `HPC_SHELL_IDLE_MS` (default 600000) closes an idle shell; the next call reopens it.
@@ -32,14 +31,15 @@ takes one network round trip. Measured on a real login node (read-only tools): `
 
 | Setting | Effect |
 |---|---|
-| `HPC_LIMITS` | Hard caps checked before every `sbatch`: JSON keyed by ssh host or `"*"`, or `@/path/limits.json`. Keys: `partitions`, `max_time`, `max_mem`, `max_cpus`, `max_gpus`, `max_array_tasks`, `max_active_jobs`, `max_active_cpus`. A mistyped key stops the server at start. A cap that cannot be checked (live usage unreadable) refuses the submit. |
+| `HPC_LIMITS` | Hard caps checked before every `sbatch`: JSON keyed by ssh host or `"*"`, or `@/path/limits.json`. Keys: `partitions`, `max_time`, `max_mem`, `max_cpus`, `max_gpus` (per task), `max_array_tasks`, `max_active_jobs`, `max_active_cpus`, `max_active_gpus` (GPUs per task x tasks, plus those already running). With several hosts, every host needs an entry or a `"*"` default. A mistyped key stops the server at start. A cap that cannot be checked (live usage unreadable) refuses the submit. |
 | `HPC_AGENT_MODE=1` | Fixed verbs only. `ssh_exec`, `ssh_interactive`, `terminal_*` and `slurm_submit_file` are not registered. Needs `HPC_AGENT_ROOT` (remote directory) and `HPC_AGENT_LOCAL_ROOT` (local directory): remote paths and local paths (symlinks resolved) are confined to them, `sync_files delete` is refused, and `slurm_cancel` works only on jobs this tool submitted under `HPC_TAG`. |
+| `HPC_SHELL_LOGIN=1` | Start the persistent shell from a login shell, for sites that put the Slurm commands on `PATH` only in profile scripts (the failure is loud: `squeue: command not found`, with a hint). |
 | `HPC_TAG` | Tag in each job's `--comment` (default `agent`); jobs of other tags, and your own jobs, cannot be cancelled in agent mode. |
 | `HPC_SNAPSHOT_HOOKS`, `HPC_SNAPSHOT_TTL_MS` | Site commands for the snapshot (e.g. a quota report), and how long `cluster_snapshot` is reused (default 15 s) so a loop does not hammer the scheduler. |
 
 Example `limits.json`: `{"*": {"partitions": ["batch"], "max_time": "24:00:00", "max_mem": "64G", "max_cpus": 16, "max_gpus": 1, "max_array_tasks": 100, "max_active_jobs": 30, "max_active_cpus": 96}}`
 
-What the guards do not do: the job's own commands are not sandboxed (a job can call `sbatch` itself); remote symlinks are not resolved; caps bind what this tool submits, not what you submit by hand. Pair them with the site's own limits.
+**What agent mode is, and is not.** It is a guardrail against mistakes and prompt-injection slips: fixed verbs, confined paths (remote symlinks are resolved on the cluster before every read, write and sync), ownership-checked cancel and log reads, caps that fail closed. It is **not a sandbox against a hostile agent**: a submitted script runs as you on the cluster and can do anything you can (call `sbatch`, change a job's comment, plant a symlink). Caps bind what this tool submits, not what you submit by hand. Pair them with the site's own limits and allocation controls.
 
 **Other clusters, MFA sites (e.g. ACCESS systems).** Nothing here assumes one site. Set `SLURM_ACCOUNT` (per cluster) for allocation-based systems. Where multi-factor login is required, configure ssh `ControlMaster` and start the server with `HPC_REQUIRE_MASTER=1`: a dead master then fails fast and is never reconnected in the background. `sacct`, `sacctmgr` or `timeout` may be missing on a site: the snapshot and `job_result` then say what is unavailable instead of failing quietly.
 

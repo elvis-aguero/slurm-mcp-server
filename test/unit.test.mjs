@@ -223,7 +223,7 @@ describe('guardCommand', () => {
   });
   test('length limit', () => {
     assert.equal(M.guardCommand('x'.repeat(M.MAX_CMD_LENGTH)), null);
-    assert.match(M.guardCommand('x'.repeat(M.MAX_CMD_LENGTH + 1)), /超过 500/);
+    assert.match(M.guardCommand('x'.repeat(M.MAX_CMD_LENGTH + 1)), /exceeds the 500-character limit/);
   });
   test('3-line commands are blocked by the ">2 lines" rule (BUG-3)', () => {
     assert.equal(M.guardCommand('a\nb\nc'), `BLOCKED: ${M.BLOCKED_PATTERNS[2].reason}`);

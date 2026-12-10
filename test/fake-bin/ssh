@@ -104,7 +104,7 @@ if (oi >= 0) {
 
 // --- Persistent shell: `ssh [opts] host bash --noprofile --norc -s` (see lib/remote-shell.mjs) ---
 // FAKE_LOGIN_MS simulates the login-shell startup a real cluster pays per `ssh host cmd`: here once per shell.
-if ((argv[argv.length - 1] || '') === 'bash --noprofile --norc -s') persistentLoop();
+if (['bash --noprofile --norc -s', "bash --login -c 'exec bash --noprofile --norc -s'"].includes(argv[argv.length - 1] || '')) persistentLoop();
 
 function persistentLoop() {
   PERSIST = true;
@@ -216,19 +216,26 @@ const PARTITIONS = [
 const QOS = { shortqos: { Name: 'shortqos', MaxJobsPU: '1', MaxSubmitPU: '', MaxTRESPU: 'cpu=32,gres/gpu=2,mem=256G', MaxWall: '' } };
 
 let r;
+if (scenario === 'sacct_missing' && /^sacct\b/.test(cmd)) out('', 127, 'bash: line 1: sacct: command not found');
 if (scenario === 'sacct_disabled' && /^sacct\b/.test(cmd)) {
   // Real message on a site with AccountingStorageType=accounting_storage/none.
   out('', 1, 'sacct: error: Slurm accounting storage is disabled');
 }
 // ---- guards: active usage, comments, duplicate check, job_result ----
 const ENV_ROWS = (process.env.FAKE_ACTIVE_JOBS || '').split(';').filter(Boolean); // "id|STATE|comment;id|STATE|comment"
-if (/^squeue -u '[^']*' -h -r -o '%C'$/.test(cmd)) {
-  if (process.env.FAKE_ACTIVE_FAIL === '1') out('', 1, 'squeue: error: Socket timed out on send/recv operation');
-  out((process.env.FAKE_ACTIVE_CPUS || '').split(',').filter(Boolean).join('\n'));
+if (/^squeue -u '[^']*' -h -r -o '%i\|%T\|%C\|%b\|%k'$/.test(cmd)) {
+  if (process.env.FAKE_ACTIVE_FAIL === '1' || process.env.FAKE_DUPCHECK_FAIL === '1') out('', 1, 'squeue: error: Socket timed out on send/recv operation');
+  // FAKE_ACTIVE_JOBS: "id|STATE|comment[|cpus[|gres]]" rows; FAKE_ACTIVE_CPUS: "1,1,4" extra anonymous running jobs
+  const rows = ENV_ROWS.map((x) => { const [id, st, c = '', cpus = '1', gres = 'N/A'] = x.split('|'); return `${id}|${st}|${cpus}|${gres}|${c}`; });
+  (process.env.FAKE_ACTIVE_CPUS || '').split(',').filter(Boolean).forEach((c, i) => rows.push(`${9000 + i}|RUNNING|${c}|N/A|`));
+  out(rows.join('\n'));
 }
-if (/^squeue -u '[^']*' -h -r -o '%i\|%T\|%k'$/.test(cmd)) {
-  if (process.env.FAKE_DUPCHECK_FAIL === '1') out('', 1, 'squeue: error: Socket timed out on send/recv operation');
-  out(ENV_ROWS.join('\n'));
+if (/^# slm-realpath\n/.test(cmd)) {
+  // FAKE_REALPATH_MAP="/home/u/proj/link=/etc": a symlink; anything else resolves to itself
+  const m = cmd.match(/\np='((?:[^']|'\\'')*)';/);
+  let path = m ? m[1].replace(/'\\''/g, "'") : '';
+  for (const kv of (process.env.FAKE_REALPATH_MAP || '').split(',').filter(Boolean)) { const [from, to] = kv.split('='); if (path === from || path.startsWith(from + '/')) path = to + path.slice(from.length); }
+  out(path);
 }
 {
   const m = cmd.match(/^squeue -j (\d+) -h -r -o '%k'$/);
@@ -251,6 +258,7 @@ if (/^echo '###mine'/.test(cmd)) {
     '###qos shortqos', 'cpu=32,mem=256G|cpu=32|1', '###qosrun', '1|4G', '8|32G'].join('\n'));
 }
 if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
+  if (process.env.FAKE_SBATCH_LOSE === '1') process.exit(255); // the job would exist, but the answer is lost: the shell/ssh dies
   if (scenario === 'sbatch_fail') {
     if (process.env.FAKE_SBATCH_ERR === 'gres') out('', 1, 'sbatch: error: Invalid generic resource (gres) specification');
     out('', 1, 'sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified');
@@ -279,6 +287,7 @@ if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
   };
   out(r[1].split(',').flatMap(id => rows[id] || []).join('\n'));
 } else if ((r = cmd.match(/^sacct -j '([^']+)' --format=StdOut/))) {
+  if (process.env.FAKE_STDOUT_PATH) out(process.env.FAKE_STDOUT_PATH);
   if (process.env.FAKE_STDOUT === 'placeholder') out('/home/u/proj/results/logs/slurm_%j.out');
   if (process.env.FAKE_STDOUT === 'empty') out('');
   if (process.env.FAKE_STDOUT === 'null') out('(null)');
@@ -325,7 +334,7 @@ if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
   out(r[2]);
 } else if (/^head -n 500 '/.test(cmd) && process.env.FAKE_SCRIPT_HEADER != null) {
   out(process.env.FAKE_SCRIPT_HEADER);
-} else if (/^(tail|head) -n \d+ '/.test(cmd) || /^cat '/.test(cmd)) {
+} else if (/^(tail|head) -n \d+ '/.test(cmd) || /^tail -c \d+ '/.test(cmd) || /^cat '/.test(cmd)) {
   out('epoch 1 loss 0.9\nepoch 2 loss 0.5');
 } else if (/^ls\b/.test(cmd) || /(&&|;)\s*ls\b/.test(cmd)) {
   out('a.txt\nb.txt');
