@@ -204,6 +204,7 @@ Start a tmux-based interactive SSH session for commands needing 2FA, confirmatio
 | | `resource_check` | Check historical resource usage |
 | | `resource_report` | Summarize usage over time period |
 | | `cluster_info` | Get cluster info + queue estimate |
+| | `cluster_snapshot` | Your jobs, pool and per-user usage, ⚠ warnings (also appended to every submit) |
 | | `cluster_switch` | Switch active cluster |
 | **Files** | `sync_files` | rsync between local and HPC |
 | **Workdir** | `workdir_set` | Set working directory (per window and cluster) |

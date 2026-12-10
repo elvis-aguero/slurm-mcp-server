@@ -8,6 +8,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { execSync, execFileSync, spawnSync, spawn as spawnChild, execFile as execFileCb } from 'child_process';
 import { RemoteShell } from './lib/remote-shell.mjs';
+import { buildSnapshotCommand, parseSnapshot, formatSnapshot } from './lib/snapshot.mjs';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, renameSync, rmdirSync, rmSync, statSync } from 'fs';
 import { join, dirname } from 'path';
 import { randomBytes } from 'crypto';
@@ -1472,7 +1473,7 @@ const server = new McpServer({
   version: '2.2.0',
 }, {
   capabilities: { logging: {} },
-  instructions: 'SLURM HPC tools via SSH. 26 tools for job management, file sync, monitoring, and interactive sessions. Supports multi-cluster setups.',
+  instructions: 'SLURM HPC tools via SSH. 27 tools for job management, file sync, monitoring, and interactive sessions. Supports multi-cluster setups.',
 });
 
 // --- Auto-prepend SLURM notifications to all tool results (piggyback) ---
@@ -1506,6 +1507,20 @@ server.tool = function(...toolArgs) {
 };
 
 // --- SSH ---
+
+// ---- State snapshot (lib/snapshot.mjs): one remote call, appended to every successful submit and on demand ----------
+// HPC_SNAPSHOT_HOOKS: operator-defined site commands run inside the same call and shown verbatim (";;"-separated),
+// e.g. "myquota;;myaccount". They come from the environment, never from the agent.
+const SNAPSHOT_HOOKS = (process.env.HPC_SNAPSHOT_HOOKS || '').split(';;').map(s => s.trim()).filter(Boolean);
+async function snapshotText(jobId = null) {
+  try {
+    const out = await sshExec(buildSnapshotCommand({ userQ: shq(SSH_USER), jobId, hooks: SNAPSHOT_HOOKS }), 20000);
+    return formatSnapshot(parseSnapshot(out), { host: SSH_HOST, user: SSH_USER, jobId }).text;
+  } catch (e) {
+    // Never fail a submit over its snapshot, and never hide that the snapshot is missing.
+    return `=== state snapshot unavailable (${briefSshError(e)}) — check slurm_status ${jobId ?? ''} ===`.replace('  ', ' ');
+  }
+}
 
 server.tool('ssh_status', 'Check if SSH connection to HPC is active', {}, async () => {
   const { state, output } = probeMaster(SSH_HOST);
@@ -2301,7 +2316,7 @@ server.tool('slurm_submit',
       rememberOutputPattern(jobId, outputPattern); // slurm_logs after sacct/scontrol forget it
       // No accounting on this cluster: a watch could never complete.
       if (sacctUnavailableFor(SSH_HOST)) {
-        return { content: [{ type: 'text', text: `${out}\n${SACCT_UNAVAILABLE_NOTE} ${jobId}.${limitHints}${resourceInfo}${workdirHint}` }] };
+        return { content: [{ type: 'text', text: `${out}\n${SACCT_UNAVAILABLE_NOTE} ${jobId}.${limitHints}${resourceInfo}${workdirHint}\n\n${await snapshotText(jobId)}` }] };
       }
       const watchErr = tryRegisterWatch(jobId, args.job_name, estSeconds, args.partition, outputPattern);
       const estMin = Math.round(estSeconds / 60);
@@ -2313,7 +2328,7 @@ server.tool('slurm_submit',
       const watchNote = watchErr
         ? `\n⚠️ The job IS queued (do not resubmit), but watch registration failed: ${watchErr} — check it with slurm_status ${jobId}.`
         : `\n👁️ Watch registered: job ${jobId}${arrayNote}, est. ${estMin}min — completion auto-notifies on the next tool call (or check slurm_watches). Do NOT poll with ssh loops.`;
-      return { content: [{ type: 'text', text: out + watchNote + limitHints + resourceInfo + workdirHint }] };
+      return { content: [{ type: 'text', text: out + watchNote + limitHints + resourceInfo + workdirHint + '\n\n' + await snapshotText(jobId) }] };
     }
     return { content: [{ type: 'text', text: out + limitHints + resourceInfo + workdirHint }] };
   } catch (e) {
@@ -2514,6 +2529,11 @@ server.tool('slurm_submit_file', 'Submit an existing .slurm/.sh script file on H
 // Only the partition QoS is queried; association limits and the job's own
 // QoS can be stricter, so the section says what it covers.
 const LIMITS_TITLE = 'Per-user limits (partition QoS only; association/job QoS not queried)';
+
+server.tool('cluster_snapshot', 'One-call state of your work on the cluster: running and pending jobs (time left, CPUs, memory, QoS, node or pending reason), usage against the QoS pool and your per-user cap, and ⚠ warnings (pool nearly full, job that will never start, failed query). Read-only. Call it before submitting a batch.', {}, async () => {
+  const text = await snapshotText(null);
+  return { content: [{ type: 'text', text }], ...(text.startsWith('=== state snapshot unavailable') ? { isError: true } : {}) };
+});
 
 server.tool('cluster_info', 'Get HPC cluster partitions, queue load, your jobs, and per-user partition limits (MaxTime / MaxJobsPU / MaxTRESPU) — check before choosing a partition for parallel work', {}, async () => {
   try {

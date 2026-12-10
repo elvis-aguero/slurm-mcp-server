@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added (fork: state snapshot)
+- `cluster_snapshot` tool, and the same snapshot appended to every successful `slurm_submit` (`lib/snapshot.mjs`, one remote call):
+  own running/pending jobs with time left, CPUs, memory, QoS and node or pending reason; QoS pool usage against its limit and own usage
+  against the per-user cap; the new job's state with Slurm's pending reason in plain words and the estimated start; `⚠` warnings for a
+  nearly full pool, a job that will never start by itself, a job that already left the queue, and any failed query (never shown as an
+  empty list). `HPC_SNAPSHOT_HOOKS` adds operator site commands (e.g. a quota report) to the same call. A failing snapshot never fails
+  the submit and is reported as unavailable.
+
 ### Changed (fork: persistent remote shell)
 - Remote commands now run in one long-lived `bash -s` per host behind one ssh channel (`lib/remote-shell.mjs`), instead of one
   `ssh host bash --login -c` per command. On a login node every `ssh host cmd` starts the user's login shell, and a conda init in

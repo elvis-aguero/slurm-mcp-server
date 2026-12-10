@@ -220,6 +220,14 @@ if (scenario === 'sacct_disabled' && /^sacct\b/.test(cmd)) {
   // Real message on a site with AccountingStorageType=accounting_storage/none.
   out('', 1, 'sacct: error: Slurm accounting storage is disabled');
 }
+if (/^echo '###mine'/.test(cmd)) {
+  // lib/snapshot.mjs script: canned sections (FAKE_SNAPSHOT_FAIL=1: the squeue query fails)
+  if (process.env.FAKE_SNAPSHOT_FAIL === '1') out('', 1, 'squeue: error: slurm_load_jobs error: Socket timed out on send/recv operation');
+  const jm = cmd.match(/squeue -j (\d+)/);
+  out(['###mine', '10407849|train-a|RUNNING|3:56|12:00|8:04|1|4G|shortqos|node1831|N/A',
+    ...(jm ? ['###job', `${jm[1]}|PENDING|Priority|2026-12-11T01:00:00`] : []),
+    '###qos shortqos', 'cpu=32,mem=256G|cpu=32|1', '###qosrun', '1|4G', '8|32G'].join('\n'));
+}
 if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
   if (scenario === 'sbatch_fail') {
     if (process.env.FAKE_SBATCH_ERR === 'gres') out('', 1, 'sbatch: error: Invalid generic resource (gres) specification');

@@ -178,6 +178,17 @@ Summarize your usage over a period: job counts, compute hours, GPU jobs, peak me
 
 ---
 
+### cluster_snapshot
+One-call state of your work: your running and pending jobs (time left, CPUs, memory, QoS, node or pending reason), your usage against the QoS pool and your per-user cap, and `⚠` warnings. Read-only; one remote command. `slurm_submit` appends the same snapshot, plus the new job's state and Slurm's pending reason in plain words with the estimated start.
+
+The warnings are the point: a pool at 90% or more of its CPU limit (new jobs will wait), you at 80% or more of your per-user cap (more jobs queue behind your own), a job whose pending reason means it will never start on its own (`PartitionTimeLimit`, `DependencyNeverSatisfied`, `InvalidAccount`, ...), a job that already left the queue, and any query that failed (a failed query is reported, never shown as an empty list). If the whole snapshot fails, `cluster_snapshot` returns an error and `slurm_submit` says the snapshot is unavailable; the submit itself still succeeds.
+
+Site commands: set `HPC_SNAPSHOT_HOOKS` (separator `;;`, e.g. `myquota;;myaccount`) to run extra commands inside the same remote call. Their output is shown verbatim. Each runs in its own `bash -c`, so a malformed hook breaks only its own output. They come from the operator's environment, never from the agent.
+
+**Parameters:** None
+
+---
+
 ### cluster_info
 Get cluster partitions (`sinfo -s`), your jobs, a queue estimate, and a `Per-user limits` section (MaxTime / MaxJobsPU / MaxTRESPU per partition, from `scontrol show partition` + `sacctmgr show qos`). If `sacctmgr` fails, partition MaxTime is still shown and the section says "QoS limits unavailable". Association-level limits are not shown.
 

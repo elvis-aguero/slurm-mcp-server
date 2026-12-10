@@ -164,10 +164,10 @@ describe('normal scenario', async () => {
       assert.equal(r.isError, true, command); assert.match(r.text, /^BLOCKED:/);
     }
   });
-  test('tools/list returns 26 tools', async () => {
+  test('tools/list returns 27 tools', async () => {
     const r = await s.rpc('tools/list', {});
-    assert.equal(r.result.tools.length, 26);
-    for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'guide']) {
+    assert.equal(r.result.tools.length, 27);
+    for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'guide']) {
       assert.ok(r.result.tools.some(t => t.name === n), n);
     }
   });
@@ -1600,6 +1600,55 @@ describe('slurm_logs remembers --output patterns (D1)', () => {
         const b = await s.call('slurm_logs', { job_id: '541806', path: bad });
         assert.equal(b.isError, true, bad);
       }
+    } finally { await s.stop(); }
+  });
+});
+
+describe('state snapshot (lib/snapshot.mjs)', () => {
+  const snapCalls = (s) => execs(s).filter(e => /^echo '###mine'/.test(e.cmd));
+  test('slurm_submit appends the snapshot: new job state with the reason in words, own usage, one remote call', async () => {
+    const s = await startServer({ env: { SLURM_MCP_POLL_MS: '600000' } });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'snap' });
+      assert.equal(r.isError, false, r.text);
+      assert.match(r.text, /Submitted batch job 541806/);
+      assert.match(r.text, /=== state snapshot \(u@fake\) ===/);
+      assert.match(r.text, /Running: 1 job\(s\), 1 CPU, 4\.0G mem \| Pending: 0/);
+      assert.match(r.text, /This job: 541806 PENDING, reason Priority, est\. start 2026-12-11T01:00:00 \(other jobs rank higher/);
+      assert.match(r.text, /QoS shortqos: all users 9\/32 CPU \(28%\)/);
+      assert.equal(snapCalls(s).length, 1, 'the whole snapshot is one remote call');
+      assert.match(snapCalls(s)[0].cmd, /squeue -j 541806 /);
+    } finally { await s.stop(); }
+  });
+  test('a failing snapshot never fails the submit, and the report says the snapshot is missing', async () => {
+    const s = await startServer({ env: { SLURM_MCP_POLL_MS: '600000', FAKE_SNAPSHOT_FAIL: '1' } });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'snap2' });
+      assert.equal(r.isError, false, r.text);
+      assert.match(r.text, /Submitted batch job 541806/);
+      assert.match(r.text, /state snapshot unavailable \(.*slurm_load_jobs error/);
+      assert.match(r.text, /Watch registered: job 541806/);
+    } finally { await s.stop(); }
+  });
+  test('cluster_snapshot is read-only, takes no arguments and submits nothing', async () => {
+    const s = await startServer({ env: { SLURM_MCP_POLL_MS: '600000' } });
+    try {
+      const r = await s.call('cluster_snapshot');
+      assert.equal(r.isError, false, r.text);
+      assert.match(r.text, /=== state snapshot/);
+      assert.ok(!/This job:/.test(r.text), 'no job id: no "This job" line');
+      assert.equal(execs(s).some(e => /\bsbatch\b/.test(e.cmd) && !/^echo '###mine'/.test(e.cmd)), false);
+      const bad = await startServer({ env: { SLURM_MCP_POLL_MS: '600000', FAKE_SNAPSHOT_FAIL: '1' } });
+      try { assert.equal((await bad.call('cluster_snapshot')).isError, true, 'an unavailable snapshot is an error, not an empty report'); } finally { await bad.stop(); }
+    } finally { await s.stop(); }
+  });
+  test('HPC_SNAPSHOT_HOOKS (operator site commands) run in the same single call, each in its own bash -c', async () => {
+    const s = await startServer({ env: { SLURM_MCP_POLL_MS: '600000', HPC_SNAPSHOT_HOOKS: 'myquota;; condo my-condo ' } });
+    try {
+      await s.call('cluster_snapshot');
+      assert.equal(snapCalls(s).length, 1);
+      const cmd = snapCalls(s)[0].cmd;
+      assert.ok(cmd.includes("bash -c 'myquota'") && cmd.includes("bash -c 'condo my-condo'"), cmd);
     } finally { await s.stop(); }
   });
 });

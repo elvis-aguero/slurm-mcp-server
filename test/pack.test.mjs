@@ -22,7 +22,7 @@ const dir = join(out, 'package');
 
 test('tarball contains only the published files', () => {
   const files = info.files.map(f => f.path).sort();
-  assert.deepEqual(files, ['LICENSE', 'README.md', 'docs/GUIDE.md', 'docs/TOOLS.md', 'index.mjs', 'lib/remote-shell.mjs', 'package.json']);
+  assert.deepEqual(files, ['LICENSE', 'README.md', 'docs/GUIDE.md', 'docs/TOOLS.md', 'index.mjs', 'lib/remote-shell.mjs', 'lib/snapshot.mjs', 'package.json']);
   assert.deepEqual(pkg.files, ['index.mjs', 'lib/', 'docs/']);
 });
 
