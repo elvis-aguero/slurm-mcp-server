@@ -189,6 +189,18 @@ Site commands: set `HPC_SNAPSHOT_HOOKS` (separator `;;`, e.g. `myquota;;myaccoun
 
 ---
 
+### job_result
+Verdict for a finished job in one call: exit code and reason (`TIMEOUT`, `OUT_OF_MEMORY`, killed by a signal, node failure, cancelled by whom), runtime, memory peak against the request, the exit record the job wrote (`slurm-mcp-<id>.exit.json`, written by the wrapper in every script `slurm_submit` renders) and the last 20 log lines. `⚠` flags for the cases that look fine in a state column: a job that `COMPLETED` in a few seconds, with an empty log, with a traceback or `Killed` in the log tail, a job that `FAILED` within seconds (usually a setup error), memory far over-requested (it counts against your fair share), and a missing exit record. Read-only. Completion notices point here.
+
+**Parameters:** `job_id` (`12345` or one array task `12345_3`)
+
+---
+
+### slurm_submit: retry safety and guards
+`request_id` (optional, `[A-Za-z0-9_.-]{1,64}`): the idempotency key. Submitting again with the same id returns the existing job (`NOT SUBMITTED AGAIN ...`), also when the first answer was lost: an active job on the cluster whose `--comment` carries the id is found too. Without one, an id is derived from the whole request, and an identical job that is still active is not submitted a second time. `force_new: true` overrides. If the duplicate check cannot run, nothing is submitted. Every rendered script has `#SBATCH --comment=slurm-mcp:<HPC_TAG>:<request id>`, an EXIT trap that writes the exit record, and one log line with node, python and loaded modules.
+
+---
+
 ### cluster_info
 Get cluster partitions (`sinfo -s`), your jobs, a queue estimate, and a `Per-user limits` section (MaxTime / MaxJobsPU / MaxTRESPU per partition, from `scontrol show partition` + `sacctmgr show qos`). If `sacctmgr` fails, partition MaxTime is still shown and the section says "QoS limits unavailable". Association-level limits are not shown.
 

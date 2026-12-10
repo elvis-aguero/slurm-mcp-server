@@ -28,6 +28,21 @@ takes one network round trip. Measured on a real login node (read-only tools): `
 - `ssh_exec` always uses a login shell, so `module`, `conda activate` and aliases work there.
 - A dead ControlMaster still fails fast and is never reconnected in the background.
 
+## Guards for agents (this fork)
+
+| Setting | Effect |
+|---|---|
+| `HPC_LIMITS` | Hard caps checked before every `sbatch`: JSON keyed by ssh host or `"*"`, or `@/path/limits.json`. Keys: `partitions`, `max_time`, `max_mem`, `max_cpus`, `max_gpus`, `max_array_tasks`, `max_active_jobs`, `max_active_cpus`. A mistyped key stops the server at start. A cap that cannot be checked (live usage unreadable) refuses the submit. |
+| `HPC_AGENT_MODE=1` | Fixed verbs only. `ssh_exec`, `ssh_interactive`, `terminal_*` and `slurm_submit_file` are not registered. Needs `HPC_AGENT_ROOT` (remote directory) and `HPC_AGENT_LOCAL_ROOT` (local directory): remote paths and local paths (symlinks resolved) are confined to them, `sync_files delete` is refused, and `slurm_cancel` works only on jobs this tool submitted under `HPC_TAG`. |
+| `HPC_TAG` | Tag in each job's `--comment` (default `agent`); jobs of other tags, and your own jobs, cannot be cancelled in agent mode. |
+| `HPC_SNAPSHOT_HOOKS`, `HPC_SNAPSHOT_TTL_MS` | Site commands for the snapshot (e.g. a quota report), and how long `cluster_snapshot` is reused (default 15 s) so a loop does not hammer the scheduler. |
+
+Example `limits.json`: `{"*": {"partitions": ["batch"], "max_time": "24:00:00", "max_mem": "64G", "max_cpus": 16, "max_gpus": 1, "max_array_tasks": 100, "max_active_jobs": 30, "max_active_cpus": 96}}`
+
+What the guards do not do: the job's own commands are not sandboxed (a job can call `sbatch` itself); remote symlinks are not resolved; caps bind what this tool submits, not what you submit by hand. Pair them with the site's own limits.
+
+**Other clusters, MFA sites (e.g. ACCESS systems).** Nothing here assumes one site. Set `SLURM_ACCOUNT` (per cluster) for allocation-based systems. Where multi-factor login is required, configure ssh `ControlMaster` and start the server with `HPC_REQUIRE_MASTER=1`: a dead master then fails fast and is never reconnected in the background. `sacct`, `sacctmgr` or `timeout` may be missing on a site: the snapshot and `job_result` then say what is unavailable instead of failing quietly.
+
 ## Quick Start (3 steps)
 
 ### 1. Set environment variables

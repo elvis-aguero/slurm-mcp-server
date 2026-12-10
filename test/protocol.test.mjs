@@ -6,7 +6,7 @@
 import { test, describe, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -164,10 +164,10 @@ describe('normal scenario', async () => {
       assert.equal(r.isError, true, command); assert.match(r.text, /^BLOCKED:/);
     }
   });
-  test('tools/list returns 27 tools', async () => {
+  test('tools/list returns 28 tools', async () => {
     const r = await s.rpc('tools/list', {});
-    assert.equal(r.result.tools.length, 27);
-    for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'guide']) {
+    assert.equal(r.result.tools.length, 28);
+    for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'job_result', 'guide']) {
       assert.ok(r.result.tools.some(t => t.name === n), n);
     }
   });
@@ -1650,5 +1650,231 @@ describe('state snapshot (lib/snapshot.mjs)', () => {
       const cmd = snapCalls(s)[0].cmd;
       assert.ok(cmd.includes("bash -c 'myquota'") && cmd.includes("bash -c 'condo my-condo'"), cmd);
     } finally { await s.stop(); }
+  });
+});
+
+describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
+  const ROOT_R = '/home/u/proj';
+  const sbatchExecs = (s) => execs(s).filter(e => /\| sbatch\b/.test(e.cmd));
+  const mkEnv = (extra = {}) => ({ SLURM_MCP_POLL_MS: '600000', ...extra });
+  const agentEnv = (extra = {}) => {
+    const local = mkdtempSync(join(tmpdir(), 'agent-local-'));
+    return { local, env: mkEnv({ HPC_AGENT_MODE: '1', HPC_AGENT_ROOT: ROOT_R, HPC_AGENT_LOCAL_ROOT: local, ...extra }) };
+  };
+
+  test('every rendered script carries the comment tag, the wrapper and the environment line; the request id is ledgered', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'g1' });
+      assert.equal(r.isError, false, r.text);
+      const lines = submitCmd(s).split('\n');
+      const at = (re) => lines.findIndex(l => re.test(l));
+      assert.ok(at(/^#SBATCH --comment=slurm-mcp:agent:auto-[0-9a-f]{16}$/) > 0, 'comment tag');
+      assert.ok(at(/^trap __slm_rec EXIT/) > at(/^#SBATCH --output=/), 'wrapper after the #SBATCH header');
+      assert.ok(at(/^trap __slm_rec EXIT/) < at(/^echo hi$/), 'wrapper before the user script');
+      assert.ok(at(/^echo "slurm-mcp: job=/) > at(/^module load x$/), 'environment line after the preamble');
+      assert.match(r.text, /Request id: auto-[0-9a-f]{16} \(submitting again with it returns this job\)/);
+      const led = readFileSync(join(s.home, '.claude', 'slurm-mcp-ledger.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+      assert.equal(led.length, 1); assert.equal(led[0].jobId, '541806'); assert.equal(led[0].tag, 'agent');
+    } finally { await s.stop(); }
+  });
+
+  test('the same request_id twice: one sbatch; the second returns the existing job', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      assert.equal((await s.call('slurm_submit', { script: 'echo hi', job_name: 'g2', request_id: 'r1' })).isError, false);
+      const again = await s.call('slurm_submit', { script: 'echo hi', job_name: 'g2', request_id: 'r1' });
+      assert.equal(again.isError, false);
+      assert.match(again.text, /NOT SUBMITTED AGAIN: request r1 is already job 541806 \(found in the local ledger\)\. Same request_id = same job/);
+      assert.equal(sbatchExecs(s).length, 1);
+    } finally { await s.stop(); }
+  });
+
+  test('a lost answer: an active job with this request id on the cluster is found and nothing is submitted', async () => {
+    const s = await startServer({ env: mkEnv({ FAKE_ACTIVE_JOBS: '541806|RUNNING|slurm-mcp:agent:r9' }) });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'g3', request_id: 'r9' });
+      assert.match(r.text, /NOT SUBMITTED AGAIN: request r9 is already job 541806 \(RUNNING\) \(found on the cluster by its --comment\)/);
+      assert.equal(sbatchExecs(s).length, 0);
+      const forced = await s.call('slurm_submit', { script: 'echo hi', job_name: 'g3', request_id: 'r9', force_new: true });
+      assert.match(forced.text, /Submitted batch job/);
+      assert.equal(sbatchExecs(s).length, 1, 'force_new submits anyway');
+    } finally { await s.stop(); }
+  });
+
+  test('FAIL CLOSED: if the duplicate check cannot run, nothing is submitted', async () => {
+    const s = await startServer({ env: mkEnv({ FAKE_DUPCHECK_FAIL: '1' }) });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'g4', request_id: 'r4' });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /could not check whether this request is already queued.*Not submitting, to avoid a duplicate/);
+      assert.equal(sbatchExecs(s).length, 0);
+    } finally { await s.stop(); }
+  });
+
+  test('HPC_LIMITS refuses over-cap requests before any sbatch, naming each cap; an in-cap request goes through', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: JSON.stringify({ '*': { max_time: '00:30:00', max_mem: '8G', max_gpus: 0, max_array_tasks: 5 } }) }) });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'g5', time: '01:00:00', mem: '16G', gpus: 1, array: '1-10' });
+      assert.equal(r.isError, true);
+      for (const re of [/time 01:00:00 is over the cap 00:30:00/, /memory 16384 MB is over the cap 8192 MB/, /1 GPU\(s\) is over the cap 0/, /array of 10 tasks is over the cap 5/, /Nothing was submitted/]) assert.match(r.text, re);
+      assert.equal(sbatchExecs(s).length, 0);
+      const ok = await s.call('slurm_submit', { script: 'echo hi', job_name: 'g5b', time: '00:20:00', mem: '4G', gpus: 0 });
+      assert.match(ok.text, /Submitted batch job/);
+    } finally { await s.stop(); }
+  });
+
+  test('active-usage caps count live jobs; unreadable usage REFUSES (fail closed)', async () => {
+    const limits = JSON.stringify({ '*': { max_active_jobs: 3, max_active_cpus: 100 } });
+    const full = await startServer({ env: mkEnv({ HPC_LIMITS: limits, FAKE_ACTIVE_CPUS: '1,1,1' }) });
+    try {
+      const r = await full.call('slurm_submit', { script: 'echo hi', job_name: 'g6' });
+      assert.equal(r.isError, true); assert.match(r.text, /3 active job\(s\) \+ 1 new is over the cap 3/);
+      assert.equal(sbatchExecs(full).length, 0);
+    } finally { await full.stop(); }
+    const blind = await startServer({ env: mkEnv({ HPC_LIMITS: limits, FAKE_ACTIVE_FAIL: '1' }) });
+    try {
+      const r = await blind.call('slurm_submit', { script: 'echo hi', job_name: 'g6b' });
+      assert.equal(r.isError, true); assert.match(r.text, /could not be read.*refusing instead of guessing/);
+      assert.equal(sbatchExecs(blind).length, 0);
+    } finally { await blind.stop(); }
+  });
+
+  test('#SBATCH lines in the script are refused when caps or agent mode are on (they would not apply), accepted otherwise', async () => {
+    const script = '#SBATCH --mem=2T\necho hi';
+    const capped = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_cpus":4}}' }) });
+    try {
+      const r = await capped.call('slurm_submit', { script, job_name: 'g7' });
+      assert.equal(r.isError, true); assert.match(r.text, /contains #SBATCH lines.*Pass resources.*as parameters/);
+    } finally { await capped.stop(); }
+    const plain = await startServer({ env: mkEnv() });
+    try { assert.match((await plain.call('slurm_submit', { script, job_name: 'g7b' })).text, /Submitted batch job/); } finally { await plain.stop(); }
+  });
+
+  test('a bad or mistyped HPC_LIMITS stops the server at start instead of silently not applying', async () => {
+    for (const [bad, re] of [['{oops', /HPC_LIMITS unreadable/], ['{"*":{"max_cpu":4}}', /unknown key "max_cpu"/], ['{"*":{"max_time":"soon"}}', /not a Slurm time/], ['@/no/such.json', /HPC_LIMITS unreadable/]]) {
+      const r = await runExpectingExit({ HPC_LIMITS: bad });
+      assert.equal(r.code, 1, bad); assert.match(r.stderr, re);
+    }
+  });
+
+  test('agent mode: arbitrary-exec tools are not even listed; the rest is', async () => {
+    const { env } = agentEnv();
+    const s = await startServer({ env });
+    try {
+      const names = (await s.rpc('tools/list', {})).result.tools.map(t => t.name);
+      for (const n of ['ssh_exec', 'ssh_interactive', 'terminal_start', 'terminal_read', 'terminal_send', 'terminal_exec', 'terminal_stop', 'slurm_submit_file']) assert.ok(!names.includes(n), `${n} must not be listed`);
+      for (const n of ['slurm_submit', 'slurm_status', 'slurm_cancel', 'cluster_snapshot', 'job_result', 'sync_files', 'ssh_read_file']) assert.ok(names.includes(n), n);
+    } finally { await s.stop(); }
+  });
+
+  test('agent mode needs fixed roots, or the server does not start', async () => {
+    const a = await runExpectingExit({ HPC_AGENT_MODE: '1' });
+    assert.equal(a.code, 1); assert.match(a.stderr, /needs HPC_AGENT_ROOT/);
+    const b = await runExpectingExit({ HPC_AGENT_MODE: '1', HPC_AGENT_ROOT: ROOT_R });
+    assert.equal(b.code, 1); assert.match(b.stderr, /needs HPC_AGENT_LOCAL_ROOT/);
+  });
+
+  test('agent mode: remote paths are confined to the root (read, write, logs, workdir_set, output_dir)', async () => {
+    const { env } = agentEnv();
+    const s = await startServer({ env });
+    try {
+      for (const p of ['/home/u/.bashrc', '/home/u/proj/../.ssh/authorized_keys', '~/x', 'rel/x', '/home/u/project2/x']) {
+        assert.equal((await s.call('ssh_read_file', { path: p })).isError, true, `read ${p}`);
+        assert.equal((await s.call('ssh_write_file', { path: p, content: 'x' })).isError, true, `write ${p}`);
+        assert.equal((await s.call('workdir_set', { path: p })).isError, true, `workdir_set ${p}`);
+      }
+      assert.match((await s.call('ssh_read_file', { path: '/etc/passwd' })).text, /outside \/home\/u\/proj/);
+      assert.equal((await s.call('ssh_read_file', { path: `${ROOT_R}/a.txt` })).isError, false);
+      assert.equal((await s.call('ssh_write_file', { path: `${ROOT_R}/a.txt`, content: 'x' })).isError, false);
+      assert.equal((await s.call('slurm_logs', { job_id: '541806', path: '/etc/shadow' })).isError, true);
+      assert.equal((await s.call('workdir_set', { path: `${ROOT_R}/run1` })).isError, false);
+      const dots = await s.call('slurm_submit', { script: 'echo hi', job_name: 'ag1', output_dir: '../../escape' });
+      assert.equal(dots.isError, true); assert.match(dots.text, /path traversal not allowed/);
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'ag1', output_dir: '/home/u/elsewhere' });
+      assert.equal(r.isError, true); assert.match(r.text, /outside \/home\/u\/proj/);
+      assert.equal(sbatchExecs(s).length, 0);
+      assert.equal((await s.call('slurm_submit', { script: 'echo hi', job_name: 'ag2' })).isError, false, 'default output_dir under the workdir is fine');
+    } finally { await s.stop(); }
+  });
+
+  test('agent mode: local paths are confined too (upload source, download target, from_file), and delete is refused', async () => {
+    const { env, local } = agentEnv();
+    mkdirSync(join(local, 'in'), { recursive: true }); writeFileSync(join(local, 'in', 'f.txt'), 'x');
+    const s = await startServer({ env });
+    try {
+      const sync = (o) => s.call('sync_files', { direction: 'upload', local_path: join(local, 'in', 'f.txt'), remote_path: `${ROOT_R}/f.txt`, ...o });
+      assert.equal((await sync({})).isError, false);
+      assert.equal((await sync({ local_path: '/etc/hosts' })).isError, true, 'upload of an outside file');
+      assert.equal((await sync({ direction: 'download', local_path: join(process.env.HOME || '/tmp', '.ssh', 'authorized_keys') })).isError, true, 'download onto an outside file');
+      assert.equal((await sync({ local_path: `${local}/../escape` })).isError, true, '.. out of the local root');
+      assert.match((await sync({ delete: true })).text, /delete is not allowed/);
+      assert.equal((await s.call('ssh_write_file', { path: `${ROOT_R}/g.txt`, from_file: '/etc/hosts' })).isError, true, 'from_file outside the local root');
+    } finally { await s.stop(); }
+  });
+
+  test('agent mode: a symlink inside the local root that points outside it is refused', async () => {
+    const { env, local } = agentEnv();
+    const outside = mkdtempSync(join(tmpdir(), 'agent-outside-')); writeFileSync(join(outside, 'secret.txt'), 's');
+    symlinkSync(outside, join(local, 'link'));
+    const s = await startServer({ env });
+    try {
+      const r = await s.call('sync_files', { direction: 'upload', local_path: join(local, 'link', 'secret.txt'), remote_path: `${ROOT_R}/s.txt` });
+      assert.equal(r.isError, true); assert.match(r.text, /outside/);
+    } finally { await s.stop(); }
+  });
+
+  test('agent mode: cancel works on jobs this tool submitted, and on nothing else', async () => {
+    const { env } = agentEnv({ FAKE_ACTIVE_JOBS: '777|RUNNING|;888|RUNNING|slurm-mcp:other-agent:rx;999|RUNNING|slurm-mcp:agent:rz' });
+    const s = await startServer({ env });
+    try {
+      assert.equal((await s.call('workdir_set', { path: ROOT_R })).isError, false);
+      assert.equal((await s.call('slurm_submit', { script: 'echo hi', job_name: 'mine' })).isError, false);
+      const cancelCmds = () => execs(s).filter(e => /^scancel /.test(e.cmd));
+      assert.match((await s.call('slurm_cancel', { job_id: '541806' })).text, /cancelled/, 'in the ledger');
+      assert.match((await s.call('slurm_cancel', { job_id: '999' })).text, /cancelled/, 'tag on the cluster, no ledger record');
+      assert.equal(cancelCmds().length, 2);
+      for (const id of ['777', '888']) { const r = await s.call('slurm_cancel', { job_id: id }); assert.equal(r.isError, true, id); assert.match(r.text, /not submitted through this tool under the tag "agent"/); }
+      assert.equal(cancelCmds().length, 2, 'the others were never cancelled');
+    } finally { await s.stop(); }
+    const blind = await startServer({ env: agentEnv({ FAKE_OWNER_FAIL: '1' }).env });
+    try { const r = await blind.call('slurm_cancel', { job_id: '123' }); assert.equal(r.isError, true); assert.match(r.text, /could not check that job 123 is yours/); } finally { await blind.stop(); }
+  });
+
+  test('without agent mode cancel is unchanged (no ownership check)', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try { assert.match((await s.call('slurm_cancel', { job_id: '4242' })).text, /Job 4242 cancelled/); } finally { await s.stop(); }
+  });
+
+  test('job_result: a clean job is ok; the exit record path comes from the ledger; failures say what happened', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      await s.call('workdir_set', { path: ROOT_R });
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'jr' });
+      const r = await s.call('job_result', { job_id: '541806' });
+      assert.equal(r.isError, false, r.text);
+      assert.match(r.text, /=== job 541806 result ===\nVerdict: COMPLETED in 00:10:00, exit 0/);
+      assert.match(r.text, /Exit record: exit 0 after 600 s on n1/);
+      assert.ok(execs(s).some(e => e.cmd.includes(`cat '${ROOT_R}/results/logs/slurm-mcp-541806.exit.json'`)), 'exit record path');
+      assert.ok(execs(s).some(e => e.cmd.includes(`tail -n 20 '${ROOT_R}/results/logs/slurm_541806.out'`)), 'log path from the remembered pattern');
+      assert.equal((await s.call('job_result', { job_id: '12;rm' })).isError, true);
+      assert.equal((await s.call('job_result', { job_id: '12_[1-3]' })).isError, true, 'one task at a time');
+    } finally { await s.stop(); }
+    const t = await startServer({ env: mkEnv({ FAKE_RESULT: '###sacct\\n541806|TIMEOUT|0:0|01:00:00|01:00:00|4G||n9|1\\n###scontrol\\nx\\n' }) });
+    try { assert.match((await t.call('job_result', { job_id: '541806' })).text, /Verdict: TIMED OUT at the 01:00:00[\s\S]*⚠ killed by the time limit/); } finally { await t.stop(); }
+    const f = await startServer({ env: mkEnv({ FAKE_RESULT: '###sacct\\n541806|COMPLETED|0:0|00:00:02|01:00:00|4G||n9|1\\n###scontrol\\nx\\n' }) });
+    try { assert.match((await f.call('job_result', { job_id: '541806' })).text, /⚠ finished in 2 s: too fast/); } finally { await f.stop(); }
+  });
+
+  test('cluster_snapshot is reused for a short TTL (one scheduler query), and HPC_SNAPSHOT_TTL_MS=0 turns the cache off', async () => {
+    const calls = (s) => execs(s).filter(e => /^echo '###mine'/.test(e.cmd)).length;
+    const s = await startServer({ env: mkEnv() });
+    try {
+      const a = await s.call('cluster_snapshot'); const b = await s.call('cluster_snapshot');
+      assert.ok(!/cached/.test(a.text)); assert.match(b.text, /\(cached \d+ s ago; reused for 15 s to spare the scheduler\)/);
+      assert.equal(calls(s), 1);
+    } finally { await s.stop(); }
+    const z = await startServer({ env: mkEnv({ HPC_SNAPSHOT_TTL_MS: '0' }) });
+    try { await z.call('cluster_snapshot'); await z.call('cluster_snapshot'); assert.equal(calls(z), 2); } finally { await z.stop(); }
   });
 });

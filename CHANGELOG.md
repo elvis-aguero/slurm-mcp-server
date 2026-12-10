@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added (fork: guards against silent failures)
+- Retry safety: `request_id` / `force_new` on `slurm_submit`; every script gets `#SBATCH --comment=slurm-mcp:<tag>:<id>`; a retry after a lost answer finds the job
+  (ledger, then the cluster) instead of submitting twice; if the check cannot run, nothing is submitted (`lib/ledger.mjs`, `lib/wrapper.mjs`).
+- Wrapper in every rendered script: an EXIT/TERM trap that writes `slurm-mcp-<id>.exit.json` (exit code, elapsed, node) and one environment line in the log.
+- `job_result` tool and a pointer in every completion notice: one verdict (exit code, reason, runtime, memory peak vs request, exit record, log tail) with warnings for
+  jobs that "completed" but probably did nothing (`lib/verdict.mjs`).
+- `HPC_LIMITS` hard caps before every sbatch, failing closed; `#SBATCH` lines inside a script are refused when caps or agent mode are on (they would not apply).
+- `HPC_AGENT_MODE=1`: arbitrary-exec tools are not registered; remote and local paths confined to fixed roots (symlinks resolved); cancel only for jobs this tool submitted
+  (`lib/policy.mjs`). `cluster_snapshot` is reused for 15 s, and the pool-wide query runs only for QoS that have a pool limit.
+
 ### Added (fork: state snapshot)
 - `cluster_snapshot` tool, and the same snapshot appended to every successful `slurm_submit` (`lib/snapshot.mjs`, one remote call):
   own running/pending jobs with time left, CPUs, memory, QoS and node or pending reason; QoS pool usage against its limit and own usage

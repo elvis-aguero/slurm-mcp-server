@@ -220,6 +220,28 @@ if (scenario === 'sacct_disabled' && /^sacct\b/.test(cmd)) {
   // Real message on a site with AccountingStorageType=accounting_storage/none.
   out('', 1, 'sacct: error: Slurm accounting storage is disabled');
 }
+// ---- guards: active usage, comments, duplicate check, job_result ----
+const ENV_ROWS = (process.env.FAKE_ACTIVE_JOBS || '').split(';').filter(Boolean); // "id|STATE|comment;id|STATE|comment"
+if (/^squeue -u '[^']*' -h -r -o '%C'$/.test(cmd)) {
+  if (process.env.FAKE_ACTIVE_FAIL === '1') out('', 1, 'squeue: error: Socket timed out on send/recv operation');
+  out((process.env.FAKE_ACTIVE_CPUS || '').split(',').filter(Boolean).join('\n'));
+}
+if (/^squeue -u '[^']*' -h -r -o '%i\|%T\|%k'$/.test(cmd)) {
+  if (process.env.FAKE_DUPCHECK_FAIL === '1') out('', 1, 'squeue: error: Socket timed out on send/recv operation');
+  out(ENV_ROWS.join('\n'));
+}
+{
+  const m = cmd.match(/^squeue -j (\d+) -h -r -o '%k'$/);
+  if (m) {
+    const row = ENV_ROWS.map((x) => x.split('|')).find((x) => x[0] === m[1]);
+    if (process.env.FAKE_OWNER_FAIL === '1') out('', 1, 'squeue: error: Socket timed out');
+    if (!row) out('', 1, 'slurm_load_jobs error: Invalid job id specified');
+    out(row.slice(2).join('|'));
+  }
+}
+if (/^echo '###sacct'/.test(cmd)) {
+  out((process.env.FAKE_RESULT || '###sacct\n541806|COMPLETED|0:0|00:10:00|00:15:00|4G||slogin-01|1\n###scontrol\nslurm_load_jobs error: Invalid job id specified\n###exit\n{"job":"541806","exit":0,"elapsed_s":600,"node":"n1","finished":"x"}\n###log\nstep 1\ndone').replace(/\\n/g, '\n'));
+}
 if (/^echo '###mine'/.test(cmd)) {
   // lib/snapshot.mjs script: canned sections (FAKE_SNAPSHOT_FAIL=1: the squeue query fails)
   if (process.env.FAKE_SNAPSHOT_FAIL === '1') out('', 1, 'squeue: error: slurm_load_jobs error: Socket timed out on send/recv operation');
