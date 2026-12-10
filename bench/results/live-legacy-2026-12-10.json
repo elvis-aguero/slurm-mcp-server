@@ -1,0 +1,40 @@
+{
+  "date": "2026-12-10T20:07:20.291Z",
+  "shell": "legacy",
+  "host_alias": "(redacted)",
+  "reps": 2,
+  "tools": {
+    "cluster_info": {
+      "median_ms": 22346,
+      "min_ms": 20672,
+      "max_ms": 22346,
+      "runs_ms": [
+        20672,
+        22346
+      ],
+      "error": null
+    },
+    "slurm_status": {
+      "median_ms": 3675,
+      "min_ms": 3525,
+      "max_ms": 3675,
+      "runs_ms": [
+        3525,
+        3675
+      ],
+      "error": null
+    },
+    "resource_check": {
+      "median_ms": 3668,
+      "min_ms": 3562,
+      "max_ms": 3668,
+      "runs_ms": [
+        3562,
+        3668
+      ],
+      "error": null
+    }
+  },
+  "first_call_ms": 3371,
+  "first_call_error": null
+}

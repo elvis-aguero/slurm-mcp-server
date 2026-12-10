@@ -1,0 +1,49 @@
+{
+  "date": "2026-12-10T20:07:08.838Z",
+  "shell": "persistent",
+  "host_alias": "(redacted)",
+  "reps": 5,
+  "tools": {
+    "cluster_info": {
+      "median_ms": 353,
+      "min_ms": 340,
+      "max_ms": 1120,
+      "runs_ms": [
+        370,
+        342,
+        1120,
+        353,
+        340
+      ],
+      "error": null
+    },
+    "slurm_status": {
+      "median_ms": 24,
+      "min_ms": 22,
+      "max_ms": 30,
+      "runs_ms": [
+        30,
+        23,
+        27,
+        24,
+        22
+      ],
+      "error": null
+    },
+    "resource_check": {
+      "median_ms": 245,
+      "min_ms": 234,
+      "max_ms": 263,
+      "runs_ms": [
+        234,
+        252,
+        236,
+        245,
+        263
+      ],
+      "error": null
+    }
+  },
+  "first_call_ms": 2378,
+  "first_call_error": null
+}

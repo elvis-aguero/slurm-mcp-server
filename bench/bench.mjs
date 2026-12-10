@@ -19,6 +19,8 @@ const DELAY = Number(arg('--delay', 200));
 const N = Number(arg('--n', 8));
 const REPS = Number(arg('--reps', 30));
 const OUT = arg('--out', null);
+const SHELL = arg('--shell', 'legacy');            // legacy | persistent  (HPC_SHELL)
+const LOGIN_MS = Number(arg('--login-ms', 0));      // simulated login-shell startup: per command (legacy) / once per shell (persistent)
 
 async function start({ delay = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'slurm-bench-'));
@@ -27,7 +29,7 @@ async function start({ delay = 0 } = {}) {
   const env = {
     ...process.env, PATH: `${FAKE_BIN}${delimiter}${process.env.PATH}`, HOME: home,
     HPC_HOST: 'fake', HPC_USER: 'u', SLURM_ACCOUNT: 'acct', HPC_PREAMBLE: 'module load x',
-    FAKE_SCENARIO: 'normal', FAKE_LOG: log, FAKE_DELAY_MS: String(delay),
+    FAKE_SCENARIO: 'normal', FAKE_LOG: log, FAKE_DELAY_MS: String(delay), FAKE_LOGIN_MS: String(LOGIN_MS), HPC_SHELL: SHELL,
     SLURM_MCP_POLL_MS: '3600000', // silence the background poller
   };
   for (const k of ['NOTIFY_WEBHOOK', 'HPC_RESOURCE_LOG', 'SLURM_MCP_NO_START', 'SLURM_DEFAULT_PARTITION', 'SLURM_DEFAULT_GPUS']) delete env[k];
@@ -66,7 +68,7 @@ const median = a => { const s = [...a].sort((x, y) => x - y); return s[Math.floo
 const p95 = a => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.ceil(s.length * 0.95) - 1)]; };
 const ms = x => Math.round(x * 10) / 10;
 
-const result = { date: new Date().toISOString(), node: process.version, delay_ms: DELAY, n_concurrent: N, reps: REPS };
+const result = { date: new Date().toISOString(), node: process.version, shell: SHELL, login_ms: LOGIN_MS, delay_ms: DELAY, n_concurrent: N, reps: REPS };
 
 // 1. round trips per tool call
 {
@@ -80,15 +82,17 @@ const result = { date: new Date().toISOString(), node: process.version, delay_ms
     ['resource_check', { job_name: 'bench' }],
   ];
   result.roundtrips = {};
+  { const w0 = performance.now(); await s.call('slurm_status', { job_id: '541806' }); result.first_call_ms = ms(performance.now() - w0); await new Promise(r => setTimeout(r, 150)); }
   for (const [name, args] of tools) {
     const before = s.entries().length;
-    let ok = true; try { await s.call(name, args); } catch { ok = false; }
+    let ok = true; const t0 = performance.now(); try { await s.call(name, args); } catch { ok = false; }
+    const call_ms = ms(performance.now() - t0);
     await new Promise(r => setTimeout(r, 150));
     const e = s.entries().slice(before);
     const c = { remote: 0, probe: 0, rsync: 0, other: 0 };
     const cmds = [];
     for (const x of e) { c[kind(x)]++; if (kind(x) === 'remote') cmds.push(String(x.argv[x.argv.length - 1]).replace(/^bash --login -c /, '').slice(0, 110)); }
-    result.roundtrips[name] = { ...c, total: e.length, ok, remote_commands: cmds };
+    result.roundtrips[name] = { ...c, total: e.length, ok, call_ms, remote_commands: cmds };
   }
   await s.stop();
 }
