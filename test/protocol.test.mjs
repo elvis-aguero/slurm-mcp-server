@@ -218,7 +218,7 @@ describe('normal scenario', async () => {
   });
   test('slurm_submit (plain) builds the expected script and registers a watch', async () => {
     assert.equal((await s.call('workdir_set', { path: '/home/u/proj' })).isError, false);
-    const r = await s.call('slurm_submit', { script: "echo 'hi there'", job_name: 'train', partition: 'batch', dependency: 'afterok:541000' });
+    const r = await s.call('slurm_submit', { script: "echo 'hi there'", job_name: 'train', partition: 'batch', dependency: 'afterok:541000', gpus: 1 });
     assert.equal(r.isError, false, r.text);
     assert.match(r.text, /Submitted batch job 541806/);
     assert.match(r.text, /Watch registered: job 541806/);
@@ -2098,5 +2098,103 @@ describe('review round 2 (current code)', () => {
   test('cluster_snapshot shows the configured caps, so an agent does not have to learn them by being refused', async () => {
     const s = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_time":"24:00:00","max_mem":"64G","max_active_gpus":4}}' }) });
     try { assert.match((await s.call('cluster_snapshot')).text, /Configured caps \(HPC_LIMITS\): time <= 24:00:00, mem <= 64G, active GPUs <= 4/); } finally { await s.stop(); }
+  });
+});
+
+describe('review round 3 (verified copy)', () => {
+  const ROOT_R = '/home/u/proj';
+  const mkEnv = (extra = {}) => ({ SLURM_MCP_POLL_MS: '600000', ...extra });
+  const sbatchExecs = (s) => execs(s).filter(e => /\| sbatch\b/.test(e.cmd));
+  const agent = (extra = {}) => mkEnv({ HPC_AGENT_MODE: '1', HPC_AGENT_ROOT: ROOT_R, HPC_AGENT_LOCAL_ROOT: mkdtempSync(join(tmpdir(), 'agent-local-')), ...extra });
+
+  test('HIGH-1: parallel submits with DIFFERENT request ids cannot exceed max_active_jobs', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_active_jobs":2}}', FAKE_DYNAMIC_JOBS: '1', FAKE_DELAY_MS: '40' }) });
+    try {
+      const rs = await Promise.all([1, 2, 3, 4, 5, 6].map((i) => s.call('slurm_submit', { script: 'echo hi', job_name: `p${i}`, request_id: `par-${i}` })));
+      assert.equal(rs.filter(r => /Submitted batch job/.test(r.text)).length, 2, rs.map(r => r.text.slice(0, 60)).join(' | '));
+      assert.equal(rs.filter(r => /is over the cap 2/.test(r.text)).length, 4);
+      assert.equal(sbatchExecs(s).length, 2);
+    } finally { await s.stop(); }
+  });
+
+  test('MEDIUM-6: two server processes with one HOME cannot both pass the same cap check', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'shared-home-'));
+    const env = mkEnv({ HPC_LIMITS: '{"*":{"max_active_jobs":1}}', FAKE_DYNAMIC_JOBS: '1', FAKE_DELAY_MS: '40' });
+    const a = await startServer({ env, home }); const b = await startServer({ env: { ...env }, home });
+    try {
+      // separate fake clusters per process (separate logs), but the lock is shared through the HOME
+      const rs = await Promise.all([a.call('slurm_submit', { script: 'echo a', job_name: 'a', request_id: 'x-1' }), b.call('slurm_submit', { script: 'echo a', job_name: 'a', request_id: 'x-1' })]);
+      assert.equal(rs.filter(r => /Submitted batch job/.test(r.text)).length + rs.filter(r => /NOT SUBMITTED AGAIN/.test(r.text)).length, 2, 'one submits, the other is told it is the same request');
+      assert.equal(rs.filter(r => /Submitted batch job/.test(r.text)).length, 1, 'the same request_id from two processes reaches sbatch once');
+    } finally { await a.stop(); await b.stop(); }
+  });
+
+  test('HIGH-2: ssh_write_file from_file refuses a binary file instead of corrupting it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bin-')); const f = join(dir, 'x.bin'); writeFileSync(f, Buffer.from([0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28, 0x41]));
+    const s = await startServer({ env: mkEnv() });
+    try {
+      const r = await s.call('ssh_write_file', { path: '/home/u/x.bin', from_file: f });
+      assert.equal(r.isError, true); assert.match(r.text, /not valid UTF-8.*sync_files/);
+      assert.equal(s.logEntries().some(e => e.kind === 'write'), false);
+      const ok = join(dir, 'ok.txt'); writeFileSync(ok, 'héllo');
+      assert.match((await s.call('ssh_write_file', { path: '/home/u/ok.txt', from_file: ok })).text, /Written 6 bytes/);
+    } finally { await s.stop(); }
+  });
+
+  test('MEDIUM-1: agent mode: an output_dir that is a symlink out of the root is refused at submit', async () => {
+    const s = await startServer({ env: agent({ FAKE_REALPATH_MAP: `${ROOT_R}/link=/etc` }) });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'sl', output_dir: `${ROOT_R}/link/out` });
+      assert.equal(r.isError, true); assert.match(r.text, /resolves to \/etc.*symlink leads out of the root/);
+      assert.equal(sbatchExecs(s).length, 0);
+      assert.equal((await s.call('slurm_submit', { script: 'echo hi', job_name: 'fine' })).isError, false, 'the default results/logs (not yet created) still works');
+    } finally { await s.stop(); }
+  });
+
+  test('MEDIUM-2: agent mode: job_result and slurm_status of a foreign job are refused', async () => {
+    const s = await startServer({ env: agent({ FAKE_ACTIVE_JOBS: '777|RUNNING|' }) });
+    try {
+      for (const [tool, args] of [['job_result', { job_id: '777' }], ['slurm_status', { job_id: '777' }]]) {
+        const r = await s.call(tool, args); assert.equal(r.isError, true, tool); assert.match(r.text, /was not submitted through this tool under the tag "agent"/, tool);
+      }
+      assert.equal(execs(s).some(e => /^echo '###sacct'/.test(e.cmd)), false, 'nothing about the foreign job was queried');
+    } finally { await s.stop(); }
+  });
+
+  test('MEDIUM-3: agent mode without HPC_LIMITS says so, in the snapshot and on stderr', async () => {
+    const s = await startServer({ env: agent() });
+    try {
+      assert.match((await s.call('cluster_snapshot')).text, /Configured caps \(HPC_LIMITS\): NONE: agent mode is running uncapped/);
+      assert.match(s.stderr(), /WARNING: agent mode without HPC_LIMITS/);
+    } finally { await s.stop(); }
+  });
+
+  test('MEDIUM-5: a failed squeue is "unknown", never "Running: 0", and cluster_snapshot is an error', async () => {
+    const s = await startServer({ env: mkEnv({ FAKE_SNAPSHOT_FAIL: '1' }) });
+    try { const r = await s.call('cluster_snapshot'); assert.equal(r.isError, true); assert.doesNotMatch(r.text, /Running: 0/); } finally { await s.stop(); }
+    const u = await startServer({ env: mkEnv({ FAKE_SNAPSHOT_PARTIAL: '1' }) });
+    try { const r = await u.call('cluster_snapshot'); assert.match(r.text, /Running: unknown/); assert.equal(r.isError, true); } finally { await u.stop(); }
+  });
+
+  test('portability: the default is no GPU; mem "none" omits --mem (and cannot be used under a mem cap)', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'cpu' });
+      assert.ok(!/--gres/.test(submitCmd(s)), 'no GPU unless asked for');
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'nomem', mem: 'none' });
+      assert.ok(!/--mem=/.test(sbatchExecs(s).at(-1).cmd), 'no --mem line');
+      assert.equal(sbatchExecs(s).length, 2);
+    } finally { await s.stop(); }
+    const c = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_mem":"8G"}}' }) });
+    try { const r = await c.call('slurm_submit', { script: 'echo hi', job_name: 'x', mem: 'none' }); assert.equal(r.isError, true); assert.match(r.text, /mem "none" cannot be checked against max_mem/); } finally { await c.stop(); }
+  });
+
+  test('small: array %0 refused; an unreadable ledger names itself; slurm_status points to job_result', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_LEDGER: mkdtempSync(join(tmpdir(), 'dir-as-ledger-')) }) });
+    try {
+      assert.match((await s.call('slurm_submit', { script: 'echo hi', job_name: 'a', array: '1-5%0' })).text, /throttle/);
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'b', request_id: 'l1' });
+      assert.equal(r.isError, true); assert.match(r.text, /cannot read the ledger .*HPC_LEDGER/);
+    } finally { await s.stop(); }
   });
 });

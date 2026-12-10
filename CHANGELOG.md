@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed (fork: adversarial review round 3, on a verified copy)
+- Active-usage caps (`max_active_*`) were advisory under parallel tool calls: submits on a host are now serialized by a lock shared across processes (`lib/lock.mjs`);
+  the same lock stops two sessions with one request id from both reaching sbatch.
+- `ssh_write_file from_file` refuses a binary file (it used to corrupt it silently); an `output_dir` that is a symlink out of the agent root is refused; `job_result` and
+  `slurm_status <id>` are ownership-gated in agent mode; remote paths that do not exist yet are resolved through their longest existing ancestor; one resolved root per host.
+- A failed `squeue` shows "Running: unknown" (and `cluster_snapshot` is an error), never "Running: 0"; agent mode without `HPC_LIMITS` says so; the no-`timeout` watchdog no longer
+  leaves sleepers or flag files; state files are mode 0600; an unreadable ledger names itself.
+- Defaults: no GPU unless asked for (was one); `mem: "none"` omits `--mem`; an array throttle of `%0` is refused; `slurm_status` points to `job_result` when the job left the queue;
+  `job_result` puts the job's own exit record in the headline when it disagrees with the state.
+
 ### Fixed (fork: adversarial review round 2)
 - A NUL (or any control character) in an agent-supplied path escaped the root check on the persistent shell, because `$(...)` drops NUL: refused in the policy and at the shell boundary.
 - A missing exit record is no longer flagged for jobs that COMPLETED, and the message names `exec` and EXIT-trap resets; unreadable ledger lines are reported on the next submit.

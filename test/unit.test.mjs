@@ -969,11 +969,12 @@ describe('sacct output buffer (G4)', () => {
 
 describe('per-cluster SLURM_DEFAULT_PARTITION / SLURM_DEFAULT_GPUS (G5)', () => {
   test('parseDefaultGpus: single value, list, empty entries, invalid', () => {
-    assert.deepEqual(M.parseDefaultGpus(undefined), [1]);
-    assert.deepEqual(M.parseDefaultGpus(''), [1]);
+    // This fork's built-in default is NO GPU: an unrequested GPU is a silent fair-share cost on a GPU cluster.
+    assert.deepEqual(M.parseDefaultGpus(undefined), [0]);
+    assert.deepEqual(M.parseDefaultGpus(''), [0]);
     assert.deepEqual(M.parseDefaultGpus('0'), [0]);
     assert.deepEqual(M.parseDefaultGpus('0,2'), [0, 2]);
-    assert.deepEqual(M.parseDefaultGpus('0,,4'), [0, 1, 4]);
+    assert.deepEqual(M.parseDefaultGpus('0,,4'), [0, 0, 4]);
     assert.equal(M.parseDefaultGpus('-1'), null);
     assert.equal(M.parseDefaultGpus('1,x'), null);
     assert.equal(M.parseDefaultGpus('1.5'), null);

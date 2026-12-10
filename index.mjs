@@ -11,6 +11,7 @@ import { RemoteShell } from './lib/remote-shell.mjs';
 import { buildSnapshotCommand, parseSnapshot, formatSnapshot } from './lib/snapshot.mjs';
 import { describeLimits, loadLimits, limitsForHost, normalizeLimits, checkRequest, arrayTaskCount, confinedPath, confinedLocal, hasSbatchDirective, gresGpuCount, AGENT_DENIED_TOOLS } from './lib/policy.mjs';
 import { Ledger, baseJobId } from './lib/ledger.mjs';
+import { withFileLock as withProcessLock } from './lib/lock.mjs';
 import { RE_TAG, RE_REQUEST_ID, commentFor, parseComment, fingerprint, wrapperLines, envLine, exitRecordPath } from './lib/wrapper.mjs';
 import { buildResultCommand, parseResult, diagnose } from './lib/verdict.mjs';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, renameSync, rmdirSync, rmSync, statSync } from 'fs';
@@ -113,7 +114,7 @@ const REQUIRE_MASTER = process.env.HPC_REQUIRE_MASTER === '1';
 const ALLOW_UNSAFE_REUSE = process.env.HPC_ALLOW_UNSAFE_REUSE === '1';
 // Returns the list of per-cluster GPU defaults, or null when an entry is invalid.
 function parseDefaultGpus(raw) {
-  const list = String(raw ?? '').split(',').map(s => (s.trim() === '' ? 1 : Number(s.trim())));
+  const list = String(raw ?? '').split(',').map(s => (s.trim() === '' ? 0 : Number(s.trim())));
   return list.every(n => Number.isInteger(n) && n >= 0) ? list : null;
 }
 const DEFAULT_GPUS_LIST = parseDefaultGpus(process.env.SLURM_DEFAULT_GPUS);
@@ -183,7 +184,7 @@ function logDebug(msg) {
 function atomicWriteJson(path, data) {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2));
+  writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
   try { renameSync(tmp, path); } catch (err) {
     try { unlinkSync(tmp); } catch { /* best effort */ }
     throw err;
@@ -1517,7 +1518,8 @@ if (LIMITS && !LIMITS['*']) {
   if (missing.length) guardConfigError(`HPC_LIMITS has no entry for ${missing.map((h) => `"${h}"`).join(', ')} and no "*" default: a host without limits would run uncapped. Add an entry or a "*" default.`);
 }
 const limitsFor = (host) => limitsForHost(LIMITS, host);
-const capsLine = (host) => describeLimits(limitsForHost(LIMITS_RAW, host));
+const capsLine = (host) => describeLimits(limitsForHost(LIMITS_RAW, host)) ?? (AGENT_MODE ? 'NONE: agent mode is running uncapped; set HPC_LIMITS' : null);
+if (AGENT_MODE && !LIMITS && process.env.SLURM_MCP_NO_START !== '1') process.stderr.write('[slurm-mcp-server] WARNING: agent mode without HPC_LIMITS: nothing caps what an agent submits\n');
 // In agent mode the work area is HPC_AGENT_ROOT unless the agent narrows it with workdir_set.
 const effectiveWorkdir = () => loadWorkdir() ?? (AGENT_MODE ? AGENT_ROOT : null);
 const refuseText = (text) => ({ content: [{ type: 'text', text }], isError: true });
@@ -1545,22 +1547,36 @@ async function withSubmitLock(key, fn) {
   const tail = prev.then(() => mine);
   submitLocks.set(key, tail);
   await prev;
-  try { return await fn(); } finally { release(); if (submitLocks.get(key) === tail) submitLocks.delete(key); }
+  try { return await withProcessLock(join(homedir(), '.claude', 'slurm-mcp-locks'), key, fn); } finally { release(); if (submitLocks.get(key) === tail) submitLocks.delete(key); }
+}
+// With active-usage caps every submit on a host must see the previous one's job before it counts: one host-wide lock (also across
+// processes sharing this HOME). Otherwise the lock is per request id, which is what retry safety needs.
+function submitLockKey(rawArgs) {
+  const lim = limitsFor(SSH_HOST);
+  const caps = lim && (lim.max_active_jobs != null || lim.max_active_cpus != null || lim.max_active_gpus != null);
+  return caps ? `${SSH_HOST}|caps` : `${SSH_HOST}|req|${rawArgs.request_id ?? JSON.stringify(rawArgs)}`;
+}
+async function agentOwnershipRefusal(what, jid) {
+  if (!AGENT_MODE) return null;
+  try { if (await ownsJob(jid)) return null; } catch (e) { return refuseText(`${what} refused: could not check that job ${jid} is yours (${briefSshError(e)}).`); }
+  return refuseText(`${what} refused: job ${jid} was not submitted through this tool under the tag "${TAG}" (or the local ledger no longer has it: a finished job whose record was lost cannot be verified). Files inside the agent root can still be read with ssh_read_file.`);
 }
 // Physical path on the cluster (symlinks resolved). A symlink inside the agent root must not lead outside it.
 async function remoteReal(p) {
-  const cmd = `# slm-realpath\np=${shq(p)}; if [ -e "$p" ] || [ -L "$p" ]; then readlink -f -- "$p"; else d=$(dirname -- "$p"); b=$(basename -- "$p"); (cd "$d" 2>/dev/null && printf '%s/%s\\n' "$(pwd -P)" "$b"); fi`;
+  // The longest EXISTING ancestor is resolved (readlink -f); the not-yet-created rest is appended unchanged.
+  const cmd = `# slm-realpath\np=${shq(p)}; rest=''; while [ ! -e "$p" ] && [ ! -L "$p" ] && [ "$p" != / ]; do rest="/$(basename -- "$p")$rest"; p=$(dirname -- "$p"); done; printf '%s%s\\n' "$(readlink -f -- "$p")" "$rest"`;
   const out = (await sshExec(cmd, 15000)).trim();
   if (!out.startsWith('/')) throw new Error(`cannot resolve ${p}`);
   return out;
 }
-let realRoot = null;
+const realRoots = new Map(); // per host: a cluster_switch must not reuse another host's resolved root
 async function agentRemoteRealErr(p) {
   if (!AGENT_MODE) return null;
   const e = agentRemoteErr(p);
   if (e) return e;
   try {
-    realRoot ??= await remoteReal(AGENT_ROOT);
+    if (!realRoots.has(SSH_HOST)) realRoots.set(SSH_HOST, await remoteReal(AGENT_ROOT));
+    const realRoot = realRoots.get(SSH_HOST);
     const r = await remoteReal(p);
     return confinedPath(realRoot, r).ok ? null : `agent mode: "${p}" resolves to ${r}, outside ${realRoot} (a symlink leads out of the root)`;
   } catch (err) { return `agent mode: could not resolve "${p}" on the cluster (${briefSshError(err)}); refusing`; }
@@ -1730,7 +1746,10 @@ server.tool('ssh_write_file', 'Write content to a file on HPC. Use this instead 
     let fileContent;
     let source;
     if (args.from_file) {
-      fileContent = readFileSync(args.from_file, 'utf8');
+      const raw = readFileSync(args.from_file);
+      try { fileContent = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw); } catch {
+        return { content: [{ type: 'text', text: `Write failed: ${args.from_file} is not valid UTF-8 text, and writing it would corrupt it. Use sync_files to upload binary files.` }], isError: true };
+      }
       source = `(from ${args.from_file})`;
     } else if (args.content !== undefined) { // "" is valid: writes an empty file
       fileContent = args.content;
@@ -1777,6 +1796,7 @@ server.tool('ssh_read_file', 'Read a file from HPC. Use this instead of ssh_exec
     const out = await sshExec(cmd, 15000);
     return { content: [{ type: 'text', text: out || '(empty file)' }] };
   } catch (e) {
+    if (e?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || /maxBuffer/.test(String(e?.message))) return { content: [{ type: 'text', text: 'Read failed: the output is over 5 MB. Read part of it with tail or head (a number of lines), or download it with sync_files.' }], isError: true };
     return { content: [{ type: 'text', text: `Read failed: ${String(e?.message ?? e)}` }], isError: true };
   }
 });
@@ -1863,6 +1883,7 @@ function validateJobId(id) {
 server.tool('slurm_status', 'Check SLURM job status (squeue + sacct). For array jobs pass the base id "12345" to see all tasks, or "12345_3" for one task.', {
   job_id: z.string().optional().describe('Job ID: "12345", hetjob component "12345+1", array task "12345_3", or task range "12345_[1-5]". Omit for all your jobs.'),
 }, async (args) => {
+  if (AGENT_MODE && args.job_id) { const _r = await agentOwnershipRefusal('slurm_status', baseJobId(args.job_id)); if (_r) return _r; }
   try {
     if (args.job_id) {
       const jid = validateJobId(args.job_id);
@@ -1888,8 +1909,9 @@ server.tool('slurm_status', 'Check SLURM job status (squeue + sacct). For array 
         '=== sacct ===',
         sacct.ok ? (sacct.text || '(no output)') : `(sacct failed: ${sacct.text})`,
       ].join('\n');
-      if (!squeue.ok && !sacct.ok) return { content: [{ type: 'text', text: `Error: ${text}` }], isError: true };
-      return { content: [{ type: 'text', text }] };
+      const leftQueue = !squeue.ok && /invalid job id/i.test(squeue.text) ? `\n\nThe job is no longer in the queue: call job_result ${jid} for the verdict.` : '';
+      if (!squeue.ok && !sacct.ok) return { content: [{ type: 'text', text: `Error: ${text}${leftQueue}` }], isError: true };
+      return { content: [{ type: 'text', text: text + leftQueue }] };
     }
     const out = await sshExec(`squeue -u ${shq(SSH_USER)}`, 15000);
     return { content: [{ type: 'text', text: out || '(no jobs)' }] };
@@ -2293,7 +2315,7 @@ server.tool('slurm_submit',
   preamble: z.boolean().optional().default(true).describe('Include HPC_PREAMBLE (module loads/conda env) in the job script. Set false for generic jobs that do not need the project environment.'),
   request_id: z.string().optional().describe('Idempotency key [A-Za-z0-9_.-]{1,64}. Submitting again with the same request_id returns the existing job instead of a second one. Pass one on every submit: a retry after a lost answer is then safe.'),
   force_new: z.boolean().optional().describe('Submit even if an identical job is still active (a retry guard is on by default).'),
-}, (rawArgs) => withSubmitLock(`${SSH_HOST}|${rawArgs.request_id ?? JSON.stringify(rawArgs)}`, async () => {
+}, (rawArgs) => withSubmitLock(submitLockKey(rawArgs), async () => {
   // Defaults — template values override these, user explicit values override template
   const DEFAULTS = { job_name: 'slurm-job', partition: defaultPartition(), gpus: defaultGpus(), mem: '4G', time: '00:15:00', output_dir: 'results/logs' };
   // Apply template, then user values, on top of defaults
@@ -2318,6 +2340,9 @@ server.tool('slurm_submit',
   // Normalize before validating so the validated string is the written one.
   if (typeof args.time === 'string') args.time = args.time.trim();
 
+  // mem:"none" omits --mem (sites that allocate whole nodes or reject --mem). It cannot be checked against a cap, so it is refused when one is set.
+  const memNone = String(args.mem).trim().toLowerCase() === 'none';
+  if (memNone) args.mem = '1M'; // placeholder for the validators below; no --mem line is written
   const argErrs = validateSubmitArgs(args);
   if (argErrs.length) {
     return { content: [{ type: 'text', text: `Submit rejected (invalid parameters):\n  - ${argErrs.join('\n  - ')}` }], isError: true };
@@ -2328,13 +2353,15 @@ server.tool('slurm_submit',
   if (!(timeSec > 0)) return refuseText('Submit rejected: time must be greater than zero (Slurm treats 0 as "no limit").');
   if (!(memToMB(args.mem) > 0)) return refuseText('Submit rejected: mem must be greater than zero (Slurm treats 0 as "all the memory of the node").');
   const lim = limitsFor(SSH_HOST);
+  if (memNone && lim?.max_mem != null) return refuseText('Submit refused: mem "none" cannot be checked against max_mem, so it is not allowed while HPC_LIMITS sets max_mem.');
+  if (args.array && /%0+$/.test(String(args.array))) return refuseText('Submit rejected: an array throttle of %0 is not valid; use %N with N >= 1 or no throttle.');
   if (LIMITS && !lim) return refuseText(`Submit refused: HPC_LIMITS has no entry for ${SSH_HOST} and no "*" default.`);
   // sbatch ignores #SBATCH lines after the first command, so a directive inside the script would silently NOT apply (and could
   // override a capped value if it were first): refuse and say where resources go.
   if ((AGENT_MODE || lim) && hasSbatchDirective(args.script)) return refuseText('Submit rejected: the script contains #SBATCH lines. Pass resources (time, mem, gpus, cpus_per_task, array, partition) as parameters; lines inside the script are not applied.');
 
   // ---- retry guard and hard caps: before any costly query, with ONE squeue call shared by both ----
-  const specFp = fingerprint({ host: SSH_HOST, user: SSH_USER, name: args.job_name, script: args.script, partition: args.partition, time: args.time, mem: args.mem, cpus: args.cpus_per_task ?? null, gpus: args.gpus ?? null, array: args.array ?? null, dependency: args.dependency ?? null, outputDir: args.output_dir, workdir: effectiveWorkdir() });
+  const specFp = fingerprint({ host: SSH_HOST, user: SSH_USER, name: args.job_name, script: args.script, partition: args.partition, time: args.time, mem: memNone ? 'none' : args.mem, cpus: args.cpus_per_task ?? null, gpus: args.gpus ?? null, array: args.array ?? null, dependency: args.dependency ?? null, outputDir: args.output_dir, workdir: effectiveWorkdir() });
   const requestId = args.request_id ?? specFp;
   const last = ledger.latest(SSH_HOST, requestId);
   const existing = (job, how, still) => ({ content: [{ type: 'text', text: `NOT SUBMITTED AGAIN: request ${requestId} is already job ${job}${still ? ` (${still})` : ''} (${how}). ${args.request_id ? 'Same request_id = same job.' : 'An identical submission is still active; pass force_new=true to submit anyway.'}${args.request_id && last?.fp && last.fp !== specFp ? ' ⚠ This request_id was used for a DIFFERENT request (script or resources differ); nothing new was submitted. Use a new request_id for a new request.' : ''} Check it with slurm_status ${job}, or job_result ${job} once it has finished.` }] });
@@ -2366,7 +2393,7 @@ server.tool('slurm_submit',
     const hist = rh.status === 'ok' ? parseResourceHistory(rh.text) : null;
     if (rh.status === 'ok' || rh.status === 'empty') sacctUnavailable.delete(SSH_HOST); // sacct answered → accounting is working (empty history is still an answer)
     if (hist) {
-      resourceInfo = formatRecommendation(hist) + checkResourceWaste(args.mem, args.time, hist);
+      resourceInfo = formatRecommendation(hist) + (memNone ? '' : checkResourceWaste(args.mem, args.time, hist));
     } else if (rh.status === 'error') {
       resourceInfo = `\n⚠️ resource history unavailable: ${rh.reason}`;
       noteSacctError(SSH_HOST, rh.reason); // accounting-less site → no watch below
@@ -2419,7 +2446,7 @@ server.tool('slurm_submit',
     return { content: [{ type: 'text', text: `Submit rejected: log directory "${outputDir}" contains "%" (sbatch would expand it in --output, but mkdir creates the literal directory) — fix output_dir or reset the workdir with workdir_set` }], isError: true };
   }
 
-  if (AGENT_MODE) { const _e = agentRemoteErr(outputDir); if (_e) return refuseText(`Submit rejected: ${_e}`); }
+  if (AGENT_MODE) { const _e = await agentRemoteRealErr(outputDir); if (_e) return refuseText(`Submit rejected: ${_e}`); }
   const outputPattern = `${outputDir}/${args.array ? 'slurm_%A_%a.out' : 'slurm_%j.out'}`;
   const lines = [
     '#!/bin/bash',
@@ -2427,7 +2454,7 @@ server.tool('slurm_submit',
     `#SBATCH --partition=${args.partition}`,
     `#SBATCH --job-name=${args.job_name}`,
     `#SBATCH --time=${args.time}`,
-    `#SBATCH --mem=${args.mem}`,
+    ...(memNone ? [] : [`#SBATCH --mem=${args.mem}`]),
     // Array tasks share %j-less names otherwise and overwrite each other's log.
     `#SBATCH --output=${outputPattern}`,
     `#SBATCH --comment=${commentFor(TAG, requestId)}`,
@@ -2509,8 +2536,7 @@ server.tool('slurm_cancel', 'Cancel a SLURM job, a single array task, or a range
   try {
     const jid = validateJobId(args.job_id);
     if (AGENT_MODE) {
-      let mine; try { mine = await ownsJob(jid); } catch (e) { return refuseText(`Cancel refused: could not check that job ${jid} is yours (${briefSshError(e)}).`); }
-      if (!mine) return refuseText(`Cancel refused: job ${jid} was not submitted through this tool under the tag "${TAG}". Agent mode cancels only jobs it submitted.`);
+      { const _r = await agentOwnershipRefusal('Cancel', jid); if (_r) return _r; }
     }
     const out = await sshExec(`scancel '${jid}' && echo "Job ${jid} cancelled"`);
     // Only a whole-job cancel ends the watch; cancelling some array tasks
@@ -2543,7 +2569,7 @@ server.tool('slurm_logs', 'Read SLURM job output log. For array jobs pass one ta
     const _e = args.path ? await agentRemoteRealErr(args.path) : null;
     if (_e) return refuseText(_e);
     if (!VALID_JOB_ID.test(args.job_id)) return refuseText(`Log read rejected: invalid job id ${args.job_id}`);
-    try { if (!(await ownsJob(args.job_id))) return refuseText(`Log read refused: job ${args.job_id} was not submitted through this tool under the tag "${TAG}".`); } catch (e) { return refuseText(`Log read refused: could not check that job ${args.job_id} is yours (${briefSshError(e)}).`); }
+    { const _r = await agentOwnershipRefusal('Log read', args.job_id); if (_r) return _r; }
   }
   try {
     const jid = validateJobId(args.job_id);
@@ -2711,7 +2737,7 @@ const LIMITS_TITLE = 'Per-user limits (partition QoS only; association/job QoS n
 
 server.tool('cluster_snapshot', 'One-call state of your work on the cluster: running and pending jobs (time left, CPUs, memory, QoS, node or pending reason), usage against the QoS pool and your per-user cap, and ⚠ warnings (pool nearly full, job that will never start, failed query). Read-only. Call it before submitting a batch.', {}, async () => {
   const text = await snapshotText(null);
-  return { content: [{ type: 'text', text }], ...(text.startsWith('=== state snapshot unavailable') ? { isError: true } : {}) };
+  return { content: [{ type: 'text', text }], ...(text.startsWith('=== state snapshot unavailable') || text.includes('Running: unknown') ? { isError: true } : {}) };
 });
 
 server.tool('job_result', 'Verdict for a finished job in one call: exit code and reason (TIMEOUT, OUT_OF_MEMORY, killed by a signal, node failure), runtime and memory used vs requested, the exit record the job wrote, and the last log lines, with ⚠ flags for jobs that "completed" but probably did nothing (finished in seconds, empty log, an error in the log tail). Read-only. Call it when a job finishes, before trusting its output.', {
@@ -2720,6 +2746,7 @@ server.tool('job_result', 'Verdict for a finished job in one call: exit code and
   try {
     const jid = validateJobId(args.job_id);
     if (!/^\d+(?:_\d+)?$/.test(jid)) return refuseText('job_result takes a plain job id or one array task ("12345_3")');
+    { const _r = await agentOwnershipRefusal('job_result', jid); if (_r) return _r; }
     const pattern = lookupOutputPattern(jid);
     const logPath = pattern ? expandLogPattern(pattern, jid) : null;
     const rec = ledger.all().filter((r) => r.host === SSH_HOST && String(r.jobId) === baseJobId(jid)).pop();

@@ -226,8 +226,9 @@ if (scenario === 'sacct_disabled' && /^sacct\b/.test(cmd)) {
 const ENV_ROWS = (process.env.FAKE_ACTIVE_JOBS || '').split(';').filter(Boolean); // "id|STATE|comment;id|STATE|comment"
 if (/^squeue -u '[^']*' -h -r -o '%i\|%T\|%C\|%b\|%k'$/.test(cmd)) {
   if (process.env.FAKE_ACTIVE_FAIL === '1' || process.env.FAKE_DUPCHECK_FAIL === '1') out('', 1, 'squeue: error: Socket timed out on send/recv operation');
+  const dyn = LOG && existsSync(`${LOG}.jobs`) ? readFileSync(`${LOG}.jobs`, 'utf8').split('\n').filter(Boolean) : [];
   // FAKE_ACTIVE_JOBS: "id|STATE|comment[|cpus[|gres]]" rows; FAKE_ACTIVE_CPUS: "1,1,4" extra anonymous running jobs
-  const rows = ENV_ROWS.map((x) => { const [id, st, c = '', cpus = '1', gres = 'N/A'] = x.split('|'); return `${id}|${st}|${cpus}|${gres}|${c}`; });
+  const rows = [...ENV_ROWS, ...dyn].map((x) => { const [id, st, c = '', cpus = '1', gres = 'N/A'] = x.split('|'); return `${id}|${st}|${cpus}|${gres}|${c}`; });
   (process.env.FAKE_ACTIVE_CPUS || '').split(',').filter(Boolean).forEach((c, i) => rows.push(`${9000 + i}|RUNNING|${c}|N/A|`));
   out(rows.join('\n'));
 }
@@ -253,6 +254,7 @@ if (/^echo '###sacct'/.test(cmd)) {
 if (/^echo '###mine'/.test(cmd)) {
   // lib/snapshot.mjs script: canned sections (FAKE_SNAPSHOT_FAIL=1: the squeue query fails)
   if (process.env.FAKE_SNAPSHOT_FAIL === '1') out('', 1, 'squeue: error: slurm_load_jobs error: Socket timed out on send/recv operation');
+  if (process.env.FAKE_SNAPSHOT_PARTIAL === '1') out('###mine\nsqueue: error: slurm_load_jobs error: Socket timed out on send/recv operation');
   const jm = cmd.match(/squeue -j (\d+)/);
   out(['###mine', '10407849|train-a|RUNNING|3:56|12:00|8:04|1|4G|shortqos|node1831|N/A',
     ...(jm ? ['###job', `${jm[1]}|PENDING|Priority|2026-12-11T01:00:00`] : []),
@@ -260,6 +262,14 @@ if (/^echo '###mine'/.test(cmd)) {
 }
 if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
   if (process.env.FAKE_SBATCH_LOSE === '1') process.exit(255); // the job would exist, but the answer is lost: the shell/ssh dies
+  if (process.env.FAKE_DYNAMIC_JOBS === '1' && LOG) {
+    // a real cluster: the job exists from now on, with its --comment, and the next squeue lists it
+    const seqF = `${LOG}.seq`; const jobsF = `${LOG}.jobs`;
+    const n = (existsSync(seqF) ? Number(readFileSync(seqF, 'utf8')) : 0) + 1; writeFileSync(seqF, String(n));
+    const id = 541805 + n; const c = (cmd.match(/--comment=(\S+)/) || [])[1] || '';
+    appendFileSync(jobsF, `${id}|PENDING|${c}\n`);
+    out(`Submitted batch job ${id}`);
+  }
   if (scenario === 'sbatch_fail') {
     if (process.env.FAKE_SBATCH_ERR === 'gres') out('', 1, 'sbatch: error: Invalid generic resource (gres) specification');
     out('', 1, 'sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified');

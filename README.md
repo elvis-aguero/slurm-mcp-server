@@ -40,11 +40,11 @@ takes one network round trip. Measured on one real login node (read-only tools, 
 
 Example `limits.json`: `{"*": {"partitions": ["batch"], "max_time": "24:00:00", "max_mem": "64G", "max_cpus": 16, "max_gpus": 1, "max_array_tasks": 100, "max_active_jobs": 30, "max_active_cpus": 96}}`
 
-**What agent mode is, and is not.** It is a guardrail against mistakes and prompt-injection slips: fixed verbs, confined paths (remote symlinks are resolved on the cluster before every read, write and sync), ownership-checked cancel and log reads, caps that fail closed. It is **not a sandbox against a hostile agent**: a submitted script runs as you on the cluster and can do anything you can (call `sbatch`, change a job's comment, plant a symlink). Caps bind what this tool submits, not what you submit by hand. Pair them with the site's own limits and allocation controls.
+**What agent mode is, and is not.** It is a guardrail against mistakes and prompt-injection slips: fixed verbs, confined paths (remote symlinks are resolved on the cluster before every read, write and sync), ownership-checked cancel and log reads, caps that fail closed. It is **not a sandbox against a hostile agent**: a submitted script runs as you on the cluster and can do anything you can (call `sbatch`, change a job's comment, plant a symlink). Caps bind what this tool submits, not what you submit by hand. Ownership checks (cancel, logs, `job_result`, `slurm_status <id>`) stop accidents, not a determined agent: `ssh_read_file` can read any file inside the agent root, and the job list in `cluster_snapshot` shows all of your jobs. With active-usage caps configured, submits on a host are serialized by a lock that is shared by all server processes using the same HOME. Agent mode without `HPC_LIMITS` runs uncapped and says so on stderr and in `cluster_snapshot`. Pair them with the site's own limits and allocation controls.
 
 **Other clusters, MFA sites (e.g. ACCESS systems).** Nothing here assumes one site. Set `SLURM_ACCOUNT` (per cluster) for allocation-based systems. Where multi-factor login is required, configure ssh `ControlMaster` and start the server with `HPC_REQUIRE_MASTER=1`: a dead master then fails fast and is never reconnected in the background. `sacct`, `sacctmgr` or `timeout` may be missing on a site: the snapshot and `job_result` then say what is unavailable instead of failing quietly.
 
-**Scheduler load.** Counts of remote Slurm commands, measured against the test double: `slurm_submit` about 8 in one shell call each (retry-guard `squeue`, history `sacct`, partition limits `scontrol`+`sacctmgr` once per process, `sbatch`, then the snapshot: `squeue` for your jobs, `squeue` for the new job, `sacctmgr` per QoS); a retry the ledger recognises costs none; `slurm_status` 2; `cluster_snapshot` 3+ (reused for 15 s); `job_result` 3. The watcher issues one batched `sacct` every `SLURM_MCP_POLL_MS` (default 30 s) while any watch exists: on a site that asks users not to poll, set `SLURM_MCP_POLL_MS=120000` or higher.
+**Scheduler load.** Counts of remote Slurm commands, measured against the test double: `slurm_submit` about 8 in one shell call each (retry-guard `squeue`, history `sacct`, partition limits `scontrol`+`sacctmgr` (cached per process when they answer), `sbatch`, then the snapshot: `squeue` for your jobs, `squeue` for the new job, `sacctmgr` per QoS); a retry the ledger recognises costs none; `slurm_status` 2; `cluster_snapshot` 3+ (reused for 15 s); `job_result` 3. The watcher issues one batched `sacct` every `SLURM_MCP_POLL_MS` (default 30 s) while any watch exists: on a site that asks users not to poll, set `SLURM_MCP_POLL_MS=120000` or higher.
 
 ## Quick Start (3 steps)
 
@@ -57,7 +57,7 @@ export HPC_USER=your-username       # Your cluster username (used for squeue/sac
 export SLURM_ACCOUNT=your-account   # SLURM account; unset = no #SBATCH --account (site default)
 export HPC_PREAMBLE='module load python/3.11\nconda activate myenv'
 export SLURM_DEFAULT_PARTITION=batch  # default partition for slurm_submit (per-cluster list allowed)
-export SLURM_DEFAULT_GPUS=1           # sites without GPUs: set SLURM_DEFAULT_GPUS=0 (per-cluster list allowed)
+export SLURM_DEFAULT_GPUS=1           # built-in default in this fork is 0 (no GPU); set 1 on a GPU-only cluster (per-cluster list allowed)
 ```
 
 Values are validated at startup (the server exits with an error otherwise);
@@ -204,7 +204,7 @@ Submit existing `.slurm`/`.sh` files on the cluster without rebuilding the scrip
 ### 🖥️ Interactive SSH
 Start a tmux-based interactive SSH session for commands needing 2FA, confirmation prompts, or long-running monitoring.
 
-## Tools (28; 20 in agent mode)
+## Tools (28; 19 in agent mode)
 
 | Category | Tool | Description |
 |----------|------|-------------|

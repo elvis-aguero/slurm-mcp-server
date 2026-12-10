@@ -212,3 +212,14 @@ describe('review findings', () => {
     await assert.rejects(s.exec('foo', { timeoutMs: 30_000 }), (e) => !e.timedOut && e.status === 124);
   });
 });
+
+describe('review round 3', () => {
+  test('MEDIUM-4: the no-timeout watchdog leaves no sleeper or flag file behind after normal commands', async () => {
+    const s = mk();
+    for (let i = 0; i < 4; i++) assert.equal((await s.run('echo ok', { timeoutMs: 91237 })).stdout, 'ok\n');
+    await new Promise((r) => setTimeout(r, 600));
+    let alive = ''; try { alive = execFileSync('pgrep', ['-f', 'sleep 92'], { encoding: 'utf8' }); } catch { alive = ''; }
+    assert.equal(alive.trim(), '', 'no watchdog sleeper');
+    s.close();
+  });
+});
