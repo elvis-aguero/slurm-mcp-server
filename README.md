@@ -1,10 +1,10 @@
 # slurm-mcp-server
 
-A zero-dependency MCP server for SLURM HPC clusters. Single file, `npx`-ready.
+An MCP server for SLURM HPC clusters (two runtime dependencies: the MCP SDK and zod; `index.mjs` plus a few modules in `lib/`). `npx`-ready.
 
 ## Highlights
 
-- **Single file, zero config** — `npx slurm-mcp-server` and you're done
+- **Few files, little config** — `npx slurm-mcp-server` with `HPC_HOST` and `HPC_USER` and you're done
 - **TTY-aware job watching** — each terminal window tracks its own jobs, no cross-talk
 - **Orphan watch adoption** — jobs outliving their session are adopted by any live instance; completion notifications survive session restarts
 - **MFA/fail2ban-safe** — never attempts non-interactive re-auth; dead SSH master ⇒ fail fast with clear guidance, polling backs off exponentially
@@ -34,6 +34,7 @@ takes one network round trip. Measured on one real login node (read-only tools, 
 | `HPC_LIMITS` | Hard caps checked before every `sbatch`: JSON keyed by ssh host or `"*"`, or `@/path/limits.json`. Keys: `partitions`, `max_time`, `max_mem`, `max_cpus`, `max_gpus` (per task), `max_array_tasks`, `max_active_jobs`, `max_active_cpus`, `max_active_gpus` (GPUs per task x tasks, plus those already running). With several hosts, every host needs an entry or a `"*"` default. A mistyped key stops the server at start. A cap that cannot be checked (live usage unreadable) refuses the submit. |
 | `HPC_AGENT_MODE=1` | Fixed verbs only. `ssh_exec`, `ssh_interactive`, `terminal_*` and `slurm_submit_file` are not registered. Needs `HPC_AGENT_ROOT` (remote directory) and `HPC_AGENT_LOCAL_ROOT` (local directory): remote paths and local paths (symlinks resolved) are confined to them, `sync_files delete` is refused, and `slurm_cancel` works only on jobs this tool submitted under `HPC_TAG`. |
 | `HPC_SHELL_LOGIN=1` | Start the persistent shell from a login shell, for sites that put the Slurm commands on `PATH` only in profile scripts (the failure is loud: `squeue: command not found`, with a hint). |
+| `HPC_LEDGER` | Path of the local ledger (default `~/.claude/slurm-mcp-ledger.jsonl`): which jobs this tool submitted, and the idempotency record of each request id. If it is lost, a retry of a still-active job is still found on the cluster by its `--comment`; a retry of a finished job is not recognised. |
 | `HPC_TAG` | Tag in each job's `--comment` (default `agent`); jobs of other tags, and your own jobs, cannot be cancelled in agent mode. |
 | `HPC_SNAPSHOT_HOOKS`, `HPC_SNAPSHOT_TTL_MS` | Site commands for the snapshot (e.g. a quota report), and how long `cluster_snapshot` is reused (default 15 s) so a loop does not hammer the scheduler. |
 
@@ -42,6 +43,8 @@ Example `limits.json`: `{"*": {"partitions": ["batch"], "max_time": "24:00:00", 
 **What agent mode is, and is not.** It is a guardrail against mistakes and prompt-injection slips: fixed verbs, confined paths (remote symlinks are resolved on the cluster before every read, write and sync), ownership-checked cancel and log reads, caps that fail closed. It is **not a sandbox against a hostile agent**: a submitted script runs as you on the cluster and can do anything you can (call `sbatch`, change a job's comment, plant a symlink). Caps bind what this tool submits, not what you submit by hand. Pair them with the site's own limits and allocation controls.
 
 **Other clusters, MFA sites (e.g. ACCESS systems).** Nothing here assumes one site. Set `SLURM_ACCOUNT` (per cluster) for allocation-based systems. Where multi-factor login is required, configure ssh `ControlMaster` and start the server with `HPC_REQUIRE_MASTER=1`: a dead master then fails fast and is never reconnected in the background. `sacct`, `sacctmgr` or `timeout` may be missing on a site: the snapshot and `job_result` then say what is unavailable instead of failing quietly.
+
+**Scheduler load.** Counts of remote Slurm commands, measured against the test double: `slurm_submit` about 8 in one shell call each (retry-guard `squeue`, history `sacct`, partition limits `scontrol`+`sacctmgr` once per process, `sbatch`, then the snapshot: `squeue` for your jobs, `squeue` for the new job, `sacctmgr` per QoS); a retry the ledger recognises costs none; `slurm_status` 2; `cluster_snapshot` 3+ (reused for 15 s); `job_result` 3. The watcher issues one batched `sacct` every `SLURM_MCP_POLL_MS` (default 30 s) while any watch exists: on a site that asks users not to poll, set `SLURM_MCP_POLL_MS=120000` or higher.
 
 ## Quick Start (3 steps)
 
@@ -201,7 +204,7 @@ Submit existing `.slurm`/`.sh` files on the cluster without rebuilding the scrip
 ### 🖥️ Interactive SSH
 Start a tmux-based interactive SSH session for commands needing 2FA, confirmation prompts, or long-running monitoring.
 
-## Tools (26)
+## Tools (28; 20 in agent mode)
 
 | Category | Tool | Description |
 |----------|------|-------------|

@@ -32,6 +32,14 @@ describe('parse + format', () => {
     assert.ok(!/\(\(/.test(r.text), r.text);
   });
 
+  test('every pending reason is explained once under the table, including comma-suffixed ones; configured caps are shown', () => {
+    const t = sample({ mine: [...MINE, '10403444|a|PENDING|0:00|6:00:00|6:00:00|2|4G|lab-condo|ReqNodeNotAvail,_UnavailableNodes:node1|N/A', '10403445|b|PENDING|0:00|6:00:00|6:00:00|2|4G|lab-condo|(Priority)|N/A'] });
+    const r = formatSnapshot(parseSnapshot(t), { caps: 'time <= 24:00:00, mem <= 64G' });
+    assert.match(r.text, /\n {2}ReqNodeNotAvail,_UnavailableNodes:node1: a requested node is down, drained or reserved/);
+    assert.match(r.text, /\n {2}Priority: other jobs rank higher/);
+    assert.match(r.text, /Configured caps \(HPC_LIMITS\): time <= 24:00:00, mem <= 64G/);
+  });
+
   test('a new job that is PENDING is explained in words, with the estimated start', () => {
     const r = formatSnapshot(parseSnapshot(sample({ job: '541806|PENDING|QOSGrpCpuLimit|2026-12-11T01:00:00' })), { jobId: '541806' });
     assert.match(r.text, /This job: 541806 PENDING, reason QOSGrpCpuLimit, est\. start 2026-12-11T01:00:00 \(the whole QoS \(shared by all its users\) is out of CPUs/);

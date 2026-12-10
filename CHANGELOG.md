@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed (fork: adversarial review round 2)
+- A NUL (or any control character) in an agent-supplied path escaped the root check on the persistent shell, because `$(...)` drops NUL: refused in the policy and at the shell boundary.
+- A missing exit record is no longer flagged for jobs that COMPLETED, and the message names `exec` and EXIT-trap resets; unreadable ledger lines are reported on the next submit.
+- `ssh_write_file` goes through the persistent shell (no new ssh per write) and no longer leaks the local ControlPath in errors; template names that are `Object.prototype` keys are refused.
+- Ergonomics: in agent mode the work area defaults to `HPC_AGENT_ROOT` (the first submit works); the snapshot explains every pending reason and prints the configured caps; the lost-answer message says what to do; empty parameter descriptions filled in; `resource_check` no longer says "MUST"; `slurm_watches` says what it is for.
+
 ### Fixed (fork: adversarial review round 1)
 - Persistent shell: a remote whose `base64 -d` fails now fails loudly at startup (was: empty "success"); a timed-out command no longer fails the next queued one;
   stderr is bounded like stdout; without GNU `timeout` a pure-bash watchdog still kills a timed-out command on the remote; a remote kill is reported as a timeout.

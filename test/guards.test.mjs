@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadLimits, limitsForHost, normalizeLimits, checkRequest, arrayTaskCount, confinedPath, hasSbatchDirective, gresGpuCount, AGENT_DENIED_TOOLS } from '../lib/policy.mjs';
+import { loadLimits, limitsForHost, normalizeLimits, checkRequest, arrayTaskCount, confinedPath, confinedLocal, hasSbatchDirective, gresGpuCount, describeLimits, AGENT_DENIED_TOOLS } from '../lib/policy.mjs';
 import { Ledger, baseJobId } from '../lib/ledger.mjs';
 import { wrapperLines, envLine, commentFor, parseComment, fingerprint, exitRecordPath } from '../lib/wrapper.mjs';
 import { parseResult, diagnose, buildResultCommand, secs } from '../lib/verdict.mjs';
@@ -68,6 +68,14 @@ describe('agent mode', () => {
     assert.equal(confinedPath(w, '/home/u/proj/').ok, true);
     for (const bad of ['/home/u/.bashrc', '/home/u/proj/../.ssh/authorized_keys', '/home/u/project2/x', '~/x', 'rel/x', '/etc/passwd', '']) assert.equal(confinedPath(w, bad).ok, false, bad);
     assert.match(confinedPath(null, '/a').reason, /HPC_AGENT_ROOT is not set/);
+  });
+  test('a NUL or any control character in a path is refused (a later layer could drop it and change the meaning)', () => {
+    for (const bad of ['/home/u/proj/\u0000../x', '/home/u/proj/a\nb', '/home/u/proj/a\u0007', '/home/u/proj/\u007f']) assert.match(confinedPath('/home/u/proj', bad).reason, /control character/, JSON.stringify(bad));
+    assert.match(confinedLocal(tmpdir(), join(tmpdir(), 'a\u0000b')).reason, /control character/);
+  });
+  test('describeLimits prints the caps as the operator wrote them', () => {
+    assert.equal(describeLimits({ partitions: ['batch', 'gpu'], max_time: '24:00:00', max_active_gpus: 4 }), 'partitions batch/gpu, time <= 24:00:00, active GPUs <= 4');
+    assert.equal(describeLimits(null), null); assert.equal(describeLimits({}), null);
   });
   test('#SBATCH lines in the user script are detected (they would override the capped resources)', () => {
     assert.equal(hasSbatchDirective('echo hi\n#SBATCH --mem=2T\n'), true);
@@ -160,6 +168,10 @@ describe('verdict', () => {
     const rec = '###exit\n{"job":"7","exit":0,"elapsed_s":600,"node":"n9","finished":"x"}\n';
     assert.match(d(sacct([A('COMPLETED', '0:0', '00:10:00')]) + rec).text, /Exit record: exit 0 after 600 s on n9/);
     assert.match(d(sacct([A('FAILED', '137:0', '00:10:00')]) + '###exit\ncat: x: No such file or directory\n', { exitExpected: true }).flags.join(), /no exit record/);
+  });
+  test('a missing exit record is only suspicious for a job that did not COMPLETE, and the message names exec and trap resets', () => {
+    assert.deepEqual(d(sacct([A('COMPLETED', '0:0', '00:10:00')]) + '###exit\ncat: x: No such file or directory\n', { exitExpected: true }).flags, []);
+    assert.match(d(sacct([A('FAILED', '137:0', '00:10:00')]) + '###exit\ncat: x: No such file or directory\n', { exitExpected: true }).flags.join(), /replaced the shell with exec or reset the EXIT trap/);
   });
   test('no accounting record and not in scontrol: UNKNOWN, never "ok"', () => {
     const r = d('###sacct\n###scontrol\nslurm_load_jobs error: Invalid job id specified\n');

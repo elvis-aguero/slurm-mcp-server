@@ -132,6 +132,7 @@ function persistentLoop() {
       const cmd = Buffer.from(m[1], 'base64').toString('utf8');
       sleep(Number(process.env.FAKE_DELAY_MS) || 0);
       log({ kind: 'exec', cmd, wrapped: false, persistent: true });
+      { const w = cmd.match(/^cat (>>?) '((?:[^']|'\\'')*)'$/); if (w) log({ kind: 'write', cmd, op: w[1], path: w[2].replace(/'\\''/g, "'"), bytes: m[2] === '-' ? 0 : Buffer.from(m[2], 'base64').length, persistent: true }); }
       let res;
       try { answer(cmd); res = { text: '', code: 0, err: '' }; } catch (e) {
         if (!(e instanceof Done)) throw e;

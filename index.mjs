@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { execSync, execFileSync, spawnSync, spawn as spawnChild, execFile as execFileCb } from 'child_process';
 import { RemoteShell } from './lib/remote-shell.mjs';
 import { buildSnapshotCommand, parseSnapshot, formatSnapshot } from './lib/snapshot.mjs';
-import { loadLimits, limitsForHost, normalizeLimits, checkRequest, arrayTaskCount, confinedPath, confinedLocal, hasSbatchDirective, gresGpuCount, AGENT_DENIED_TOOLS } from './lib/policy.mjs';
+import { describeLimits, loadLimits, limitsForHost, normalizeLimits, checkRequest, arrayTaskCount, confinedPath, confinedLocal, hasSbatchDirective, gresGpuCount, AGENT_DENIED_TOOLS } from './lib/policy.mjs';
 import { Ledger, baseJobId } from './lib/ledger.mjs';
 import { RE_TAG, RE_REQUEST_ID, commentFor, parseComment, fingerprint, wrapperLines, envLine, exitRecordPath } from './lib/wrapper.mjs';
 import { buildResultCommand, parseResult, diagnose } from './lib/verdict.mjs';
@@ -1504,10 +1504,12 @@ if (AGENT_MODE) {
   if (!AGENT_ROOT || !AGENT_ROOT.startsWith('/') || /[\s'"%]/.test(AGENT_ROOT)) guardConfigError('HPC_AGENT_MODE=1 needs HPC_AGENT_ROOT: the absolute remote directory agents may use (no spaces, quotes or %)');
   if (!AGENT_LOCAL_ROOT || !AGENT_LOCAL_ROOT.startsWith('/') || !existsSync(AGENT_LOCAL_ROOT)) guardConfigError('HPC_AGENT_MODE=1 needs HPC_AGENT_LOCAL_ROOT: an existing absolute local directory that sync_files and from_file may use');
 }
+let LIMITS_RAW = null;
 const LIMITS = (() => {
   const r = loadLimits(process.env.HPC_LIMITS, { readFile: (p) => readFileSync(p, 'utf8') });
   if (!r.ok) guardConfigError(r.error);
   if (!r.limits) return null;
+  LIMITS_RAW = r.limits;
   try { return Object.fromEntries(Object.entries(r.limits).map(([h, l]) => [h, normalizeLimits(l, { parseTime: parseSlurmTime, parseMem: memToMB })])); } catch (e) { guardConfigError(e.message); }
 })();
 if (LIMITS && !LIMITS['*']) {
@@ -1515,6 +1517,9 @@ if (LIMITS && !LIMITS['*']) {
   if (missing.length) guardConfigError(`HPC_LIMITS has no entry for ${missing.map((h) => `"${h}"`).join(', ')} and no "*" default: a host without limits would run uncapped. Add an entry or a "*" default.`);
 }
 const limitsFor = (host) => limitsForHost(LIMITS, host);
+const capsLine = (host) => describeLimits(limitsForHost(LIMITS_RAW, host));
+// In agent mode the work area is HPC_AGENT_ROOT unless the agent narrows it with workdir_set.
+const effectiveWorkdir = () => loadWorkdir() ?? (AGENT_MODE ? AGENT_ROOT : null);
 const refuseText = (text) => ({ content: [{ type: 'text', text }], isError: true });
 const agentRemoteErr = (p) => (AGENT_MODE ? (confinedPath(AGENT_ROOT, p).reason ?? null) : null);
 const agentLocalErr = (p) => (AGENT_MODE ? (confinedLocal(AGENT_LOCAL_ROOT, p).reason ?? null) : null);
@@ -1614,7 +1619,7 @@ async function snapshotText(jobId = null) {
   }
   try {
     const out = await sshExec(buildSnapshotCommand({ userQ: shq(SSH_USER), jobId, hooks: SNAPSHOT_HOOKS }), 20000);
-    const text = formatSnapshot(parseSnapshot(out), { host: SSH_HOST, user: SSH_USER, jobId }).text;
+    const text = formatSnapshot(parseSnapshot(out), { host: SSH_HOST, user: SSH_USER, jobId, caps: capsLine(SSH_HOST) }).text;
     if (jobId == null) snapCache = { host: SSH_HOST, at: Date.now(), text };
     return text;
   } catch (e) {
@@ -1734,6 +1739,11 @@ server.tool('ssh_write_file', 'Write content to a file on HPC. Use this instead 
       return { content: [{ type: 'text', text: 'Write failed: provide either content or from_file' }], isError: true };
     }
     const op = args.append ? '>>' : '>';
+    if (SHELL_MODE === 'persistent') {
+      if (Buffer.byteLength(fileContent) > 20_000_000) return { content: [{ type: 'text', text: 'Write failed: content over 20 MB; use sync_files' }], isError: true };
+      await shellFor(SSH_HOST).exec(`cat ${op} ${shq(args.path)}`, { timeoutMs: 30000, input: fileContent });
+      return { content: [{ type: 'text', text: `Written ${Buffer.byteLength(fileContent, 'utf8')} bytes → ${args.path} ${source}`.trim() }] };
+    }
     // Same fail-fast as sshExec: a dead master means any connect attempt is a
     // doomed Duo-less auth against the bastion.
     const mode = probeMaster(SSH_HOST).state;
@@ -1750,7 +1760,7 @@ server.tool('ssh_write_file', 'Write content to a file on HPC. Use this instead 
     const bytes = Buffer.byteLength(fileContent, 'utf8');
     return { content: [{ type: 'text', text: `Written ${bytes} bytes → ${args.path} ${source}`.trim() }] };
   } catch (e) {
-    return { content: [{ type: 'text', text: `Write failed: ${String(e?.message ?? e)}` }], isError: true };
+    return { content: [{ type: 'text', text: `Write failed: ${String(e?.message ?? e).replace(/ControlPath=\S+/g, 'ControlPath=…')}` }], isError: true };
   }
 });
 
@@ -1811,14 +1821,14 @@ function saveTemplates(t) {
 
 server.tool('template_save', 'Save a reusable SLURM job template', {
   name: z.string().describe('Template name (e.g. "gpu-a100", "cpu-quick")'),
-  partition: z.string().optional(),
-  gpus: z.number().optional(),
-  mem: z.string().optional(),
-  time: z.string().optional(),
-  cpus_per_task: z.number().optional(),
+  partition: z.string().optional().describe('Default partition'),
+  gpus: z.number().optional().describe('Default GPUs per task'),
+  mem: z.string().optional().describe('Default memory, e.g. 8G'),
+  time: z.string().optional().describe('Default time limit, e.g. 02:00:00'),
+  cpus_per_task: z.number().optional().describe('Default CPUs per task'),
   preamble: z.string().optional().describe('Extra shell lines injected after HPC_PREAMBLE and before cd/the main script when this template is used'),
 }, async (args) => {
-  if (!/^[A-Za-z0-9_.-]{1,40}$/.test(args.name)) return refuseText('Template name must match [A-Za-z0-9_.-]{1,40}');
+  if (!/^[A-Za-z0-9_.-]{1,40}$/.test(args.name) || ['__proto__', 'constructor', 'prototype'].includes(args.name)) return refuseText('Template name must match [A-Za-z0-9_.-]{1,40} and not be a reserved word');
   const { name, ...config } = args;
   // Remove undefined values
   Object.keys(config).forEach(k => config[k] === undefined && delete config[k]);
@@ -2065,7 +2075,7 @@ async function queryResourceLog(pattern) {
   }
 }
 
-server.tool('resource_check', 'Check actual resource usage of past jobs (MUST call before sbatch)', {
+server.tool('resource_check', 'Look up the resource usage of past jobs by job name (slurm_submit already does this and prints a recommendation; call this to look without submitting)', {
   job_name: z.string().describe('Job name pattern to search (case-insensitive substring of recent COMPLETED job names)'),
 }, async (args) => {
   try {
@@ -2266,7 +2276,7 @@ function gresHint(err) {
 }
 
 server.tool('slurm_submit',
-  'Submit a SLURM batch job built from a command string. Auto-registers a completion watch: when the job (or, for arrays, EVERY task) finishes, a notification with an ok/failed tally is prepended to your next tool result — never poll with ssh loops. ' +
+  'Submit a SLURM batch job built from a command string. Pass request_id so a retry is safe. In agent mode the work area defaults to HPC_AGENT_ROOT. Auto-registers a completion watch: when the job (or, for arrays, EVERY task) finishes, a notification with an ok/failed tally is prepended to your next tool result — never poll with ssh loops. ' +
   'For many independent chunks use `array` (e.g. "1-20" or "1-100%10"; each task reads $SLURM_ARRAY_TASK_ID; logs go to slurm_<jobid>_<task>.out). ' +
   'Chain jobs with `dependency` (e.g. "afterok:12345"). Checks past resource usage, and appends ⚠️ hints (non-blocking) when the partition has a per-user cap that will serialize your jobs or reject the request (gpus/mem/time over the cap).', {
   script: z.string().describe('Main command(s) to run inside the job'),
@@ -2275,7 +2285,7 @@ server.tool('slurm_submit',
   gpus: z.number().optional().describe(`Number of GPUs (default: ${DEFAULT_GPUS_LIST.join(' / ')}${DEFAULT_GPUS_LIST.length > 1 ? ' per cluster, HPC_HOST order' : ''}; 0 = no --gres line). Some sites reject 0 (every job must request ≥1 GPU).`),
   mem: z.string().optional().describe('Memory, e.g. 4G / 512M (default: 4G)'),
   time: z.string().optional().describe('Time limit: M, M:S, H:M:S, D-H, D-H:M or D-H:M:S (default: 00:15:00)'),
-  cpus_per_task: z.number().optional(),
+  cpus_per_task: z.number().optional().describe('CPUs per task (default 1)'),
   output_dir: z.string().optional().describe('Log output dir (default: results/logs, under the workdir if set). Avoid /tmp — it is node-local.'),
   array: z.string().optional().describe('SLURM array spec: "1-10", "1,3,5-7", "1-100%5" (%N = max concurrent tasks). Each task gets $SLURM_ARRAY_TASK_ID.'),
   dependency: z.string().optional().describe('SLURM dependency, e.g. "afterok:12345", "afterany:12345_2", "singleton"'),
@@ -2291,7 +2301,7 @@ server.tool('slurm_submit',
   let extraPreamble = null;
   if (rawArgs.template) {
     const templates = loadTemplates();
-    const tmpl = templates[rawArgs.template];
+    const tmpl = Object.hasOwn(templates, rawArgs.template) ? templates[rawArgs.template] : undefined;
     // Why: silently falling back to defaults submitted jobs with the wrong
     // partition/resources when a template name was mistyped.
     if (!tmpl) {
@@ -2324,7 +2334,7 @@ server.tool('slurm_submit',
   if ((AGENT_MODE || lim) && hasSbatchDirective(args.script)) return refuseText('Submit rejected: the script contains #SBATCH lines. Pass resources (time, mem, gpus, cpus_per_task, array, partition) as parameters; lines inside the script are not applied.');
 
   // ---- retry guard and hard caps: before any costly query, with ONE squeue call shared by both ----
-  const specFp = fingerprint({ host: SSH_HOST, user: SSH_USER, name: args.job_name, script: args.script, partition: args.partition, time: args.time, mem: args.mem, cpus: args.cpus_per_task ?? null, gpus: args.gpus ?? null, array: args.array ?? null, dependency: args.dependency ?? null, outputDir: args.output_dir, workdir: loadWorkdir() });
+  const specFp = fingerprint({ host: SSH_HOST, user: SSH_USER, name: args.job_name, script: args.script, partition: args.partition, time: args.time, mem: args.mem, cpus: args.cpus_per_task ?? null, gpus: args.gpus ?? null, array: args.array ?? null, dependency: args.dependency ?? null, outputDir: args.output_dir, workdir: effectiveWorkdir() });
   const requestId = args.request_id ?? specFp;
   const last = ledger.latest(SSH_HOST, requestId);
   const existing = (job, how, still) => ({ content: [{ type: 'text', text: `NOT SUBMITTED AGAIN: request ${requestId} is already job ${job}${still ? ` (${still})` : ''} (${how}). ${args.request_id ? 'Same request_id = same job.' : 'An identical submission is still active; pass force_new=true to submit anyway.'}${args.request_id && last?.fp && last.fp !== specFp ? ' ⚠ This request_id was used for a DIFFERENT request (script or resources differ); nothing new was submitted. Use a new request_id for a new request.' : ''} Check it with slurm_status ${job}, or job_result ${job} once it has finished.` }] });
@@ -2364,7 +2374,7 @@ server.tool('slurm_submit',
   } catch { /* non-fatal */ }
 
   // --- Workdir guard ---
-  const storedWorkdir = loadWorkdir();
+  const storedWorkdir = effectiveWorkdir();
   let workdirHint = '';
   let cdLine = '';
   let outputDir = args.output_dir;
@@ -2465,7 +2475,8 @@ server.tool('slurm_submit',
       rememberOutputPattern(jobId, outputPattern); // slurm_logs after sacct/scontrol forget it
       let ledgerNote = '';
       try { ledger.add({ host: SSH_HOST, user: SSH_USER, tag: TAG, requestId, jobId, status: 'submitted', fp: specFp, name: args.job_name, outputDir, outputPattern }); } catch (e) { ledgerNote = `\n⚠ the local ledger could not be written (${e.message}): a retry will not be recognised from the ledger, only from the cluster.`; logDebug(`ledger write failed: ${e.message}`); }
-      const idNote = `\nRequest id: ${requestId} (submitting again with it returns this job).${ledgerNote}`;
+      const badLedger = ledger.badLines ? `\n⚠ ${ledger.badLines} unreadable line(s) in the ledger (${ledger.file}): a retry of a FINISHED job with the same request_id may not be recognised.` : '';
+      const idNote = `\nRequest id: ${requestId} (submitting again with it returns this job).${ledgerNote}${badLedger}`;
       // No accounting on this cluster: a watch could never complete.
       if (sacctUnavailableFor(SSH_HOST)) {
         return { content: [{ type: 'text', text: `${out}\n${SACCT_UNAVAILABLE_NOTE} ${jobId}.${idNote}${limitHints}${resourceInfo}${workdirHint}\n\n${await snapshotText(jobId)}` }] };
@@ -2487,7 +2498,7 @@ server.tool('slurm_submit',
     // sbatch ran and said no (a real exit status): the request did not create a job. Anything else (timeout, dead ssh) is unknown.
     const definitive = typeof e?.status === 'number' && e.status !== 255 && !e?.timedOut && !e?.dead;
     if (definitive) { try { ledger.add({ host: SSH_HOST, user: SSH_USER, tag: TAG, requestId, status: 'failed', fp: specFp }); } catch { /* best effort */ } }
-    const unknown = definitive ? '' : `\n⚠ Outcome unknown: the submit may or may not have reached the cluster. Retry with the SAME request_id (${requestId}): an active job is found by its --comment, and a blind duplicate is refused.`;
+    const unknown = definitive ? '' : `\n⚠ Outcome unknown: the job may or may not have been created. Call slurm_submit again with the identical arguments (request_id ${requestId}): an active job is found by its --comment, and a blind duplicate is refused. Do not change the request_id.`;
     return { content: [{ type: 'text', text: `Submit failed: ${String(e?.message ?? e)}${gresHint(e)}${limitHints}${unknown}` }], isError: true };
   }
 }));
@@ -2830,7 +2841,7 @@ function summarizeResourceReport(raw) {
 
 server.tool('resource_report', 'Summarize resource usage over a time period', {
   days: z.number().min(0).max(3650).optional().default(7).describe('Number of days to look back (default 7)'),
-  format: z.enum(['text', 'csv']).optional().default('text'),
+  format: z.enum(['text', 'csv']).optional().default('text').describe('text = readable summary; csv = one row per job'),
 }, async (args) => {
   try {
     const raw = await sshExec(
@@ -2897,10 +2908,10 @@ function rsyncSupportsProtectArgs() {
 }
 
 server.tool('sync_files', 'Sync files between local and HPC via rsync', {
-  direction: z.enum(['upload', 'download']),
+  direction: z.enum(['upload', 'download']).describe('upload = this computer to the cluster; download = cluster to this computer'),
   local_path: z.string().describe('Local absolute path'),
   remote_path: z.string().describe('Remote path on HPC (use ~ for home)'),
-  delete: z.boolean().optional().default(false),
+  delete: z.boolean().optional().default(false).describe('rsync --delete: remove files at the destination that are not at the source. Refused in agent mode'),
 }, async (args) => {
   { const _e = (await agentRemoteRealErr(args.remote_path)) || agentLocalErr(expandLocalHome(args.local_path)) || (AGENT_MODE && args.delete ? 'agent mode: sync_files delete is not allowed' : null); if (_e) return refuseText(_e); }
   const localErr = validatePath(args.local_path, 'local_path');
@@ -3121,7 +3132,7 @@ server.tool('guide', 'Read the HPC guide (experiment workflow, data, SLURM templ
   }
 });
 
-server.tool('slurm_watches', 'List active SLURM job watches and pending notifications', {}, async () => {
+server.tool('slurm_watches', 'Show active job watches and any completion notices not yet delivered. Notices are also attached to your next tool call; use this to read them without making another call', {}, async () => {
   try {
     const watches = loadWatches();
     const myWatches = watches.filter(w => w.tty === windowTty);

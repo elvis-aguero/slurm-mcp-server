@@ -323,7 +323,7 @@ describe('normal scenario', async () => {
     assert.equal(r.isError, false, r.text);
     assert.match(r.text, /Written 6 bytes/);
     const w = s.logEntries().filter(e => e.kind === 'write').at(-1);
-    assert.deepEqual(w.argv.slice(0, 7), [...cmOpts(), 'fake']);
+    assert.deepEqual(w.argv.slice(0, cmOpts().length + hostArgs().length), [...cmOpts(), ...hostArgs()]);
     assert.equal(w.path, "/home/u/proj/it's here.txt");
     assert.equal(w.bytes, 6);
   });
@@ -1030,7 +1030,7 @@ describe('ProxyCommand=false only in ControlMaster mode (C1)', () => {
       const calls = sshCalls(s);
       assert.ok(calls.length >= 4);
       for (const c of calls) {
-        const ha = /^bash --login -c /.test(c.argv.at(-1) || '') || c.kind === 'write' ? ['fake'] : hostArgs();
+        const ha = /^bash --login -c /.test(c.argv.at(-1) || '') || (c.kind === 'write' && !c.persistent) ? ['fake'] : hostArgs();
         assert.deepEqual(c.argv.slice(0, 2 + ha.length), ['-o', 'BatchMode=yes', ...ha], JSON.stringify(c.argv));
         assert.ok(!c.argv.includes('ProxyCommand=false'));
       }
@@ -1902,7 +1902,7 @@ describe('review findings (adversarial review of the guards)', () => {
     const s = await startServer({ env: mkEnv({ FAKE_SBATCH_LOSE: '1' }) });
     try {
       const first = await s.call('slurm_submit', { script: 'echo hi', job_name: 'lost', request_id: 'lost1' });
-      assert.equal(first.isError, true); assert.match(first.text, /Outcome unknown.*SAME request_id \(lost1\)/);
+      assert.equal(first.isError, true); assert.match(first.text, /Outcome unknown.*identical arguments \(request_id lost1\)/);
       assert.equal(sbatchExecs(s).length, 1);
       const retry = await s.call('slurm_submit', { script: 'echo hi', job_name: 'lost', request_id: 'lost1' });
       assert.equal(retry.isError, true); assert.match(retry.text, /its answer never arrived, and no active job carries that id/);
@@ -2021,5 +2021,82 @@ describe('review findings (adversarial review of the guards)', () => {
       assert.equal((await s.call('template_save', { name: 'ok-name', partition: 'batch' })).isError, false);
       assert.equal((await s.call('slurm_logs', { job_id: '541806', lines: 1.5 })).isError, true);
     } finally { await s.stop(); }
+  });
+});
+
+describe('review round 2 (current code)', () => {
+  const ROOT_R = '/home/u/proj';
+  const mkEnv = (extra = {}) => ({ SLURM_MCP_POLL_MS: '600000', ...extra });
+  const agent = (extra = {}) => mkEnv({ HPC_AGENT_MODE: '1', HPC_AGENT_ROOT: ROOT_R, HPC_AGENT_LOCAL_ROOT: mkdtempSync(join(tmpdir(), 'agent-local-')), ...extra });
+
+  test('a NUL byte cannot walk out of the agent root through ssh_read_file', async () => {
+    const s = await startServer({ env: agent() });
+    try {
+      for (const p of [`${ROOT_R}/\u0000../outside.txt`, `${ROOT_R}/\u0000../\u0000../etc/hosts`]) {
+        const r = await s.call('ssh_read_file', { path: p });
+        assert.equal(r.isError, true, JSON.stringify(p)); assert.match(r.text, /control character/);
+      }
+      assert.equal(execs(s).some(e => /outside\.txt|etc\/hosts/.test(e.cmd)), false, 'nothing reached the shell');
+    } finally { await s.stop(); }
+  });
+
+  test('agent mode: the first submit works without workdir_set (the work area defaults to the agent root)', async () => {
+    const s = await startServer({ env: agent() });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'first' });
+      assert.equal(r.isError, false, r.text);
+      assert.match(submitCmd(s), new RegExp(`--output=${ROOT_R}/results/logs/slurm_%j\\.out`));
+      assert.match(submitCmd(s), new RegExp(`cd -- '${ROOT_R}' \\|\\| exit 1`));
+    } finally { await s.stop(); }
+  });
+
+  test('a corrupt ledger is reported on the next successful submit, not ignored', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      mkdirSync(join(s.home, '.claude'), { recursive: true });
+      writeFileSync(join(s.home, '.claude', 'slurm-mcp-ledger.jsonl'), 'garbage{\n');
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'cl', request_id: 'c1' });
+      assert.match(r.text, /Submitted batch job/);
+      assert.match(r.text, /1 unreadable line\(s\) in the ledger .*may not be recognised/);
+    } finally { await s.stop(); }
+  });
+
+  test('ssh_write_file goes through the persistent shell and an error does not leak the local ControlPath', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      const r = await s.call('ssh_write_file', { path: '/home/u/f.txt', content: 'héllo' });
+      assert.equal(r.isError, false, r.text); assert.match(r.text, /Written 6 bytes/);
+      const w = s.logEntries().find(e => e.kind === 'write');
+      assert.equal(w.path, '/home/u/f.txt'); assert.equal(w.bytes, 6);
+      if (process.env.HPC_SHELL !== 'legacy') assert.equal(w.persistent, true, 'written through the persistent shell, not a new ssh per write');
+    } finally { await s.stop(); }
+  });
+
+  test('a template name that is an Object.prototype key is not a template', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      for (const name of ['constructor', 'toString', '__proto__']) {
+        const r = await s.call('slurm_submit', { script: 'echo hi', template: name });
+        assert.equal(r.isError, true, name); assert.match(r.text, /Unknown template/);
+      }
+      assert.equal((await s.call('template_save', { name: '__proto__', partition: 'x' })).isError, true);
+    } finally { await s.stop(); }
+  });
+
+  test('tool descriptions: no stale "MUST", every sync_files parameter described, the watch tool says what it is for', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      const tools = (await s.rpc('tools/list', {})).result.tools;
+      const by = (n) => tools.find(t => t.name === n);
+      assert.doesNotMatch(by('resource_check').description, /MUST/);
+      assert.match(by('slurm_watches').description, /use this to read them without making another call/);
+      for (const n of ['sync_files', 'template_save', 'resource_report', 'slurm_submit']) for (const [k, v] of Object.entries(by(n).inputSchema.properties)) assert.ok(v.description, `${n}.${k} has no description`);
+      assert.match(by('slurm_submit').description, /Pass request_id so a retry is safe/);
+    } finally { await s.stop(); }
+  });
+
+  test('cluster_snapshot shows the configured caps, so an agent does not have to learn them by being refused', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_time":"24:00:00","max_mem":"64G","max_active_gpus":4}}' }) });
+    try { assert.match((await s.call('cluster_snapshot')).text, /Configured caps \(HPC_LIMITS\): time <= 24:00:00, mem <= 64G, active GPUs <= 4/); } finally { await s.stop(); }
   });
 });

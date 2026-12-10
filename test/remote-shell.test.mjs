@@ -163,6 +163,10 @@ describe('review findings', () => {
     const s = mk();
     await assert.rejects(s.run('   '), /empty command/);
   });
+  test('a NUL byte in a command is refused, not silently dropped by the remote shell', async () => {
+    const s = mk();
+    await assert.rejects(s.run('cat /tmp/a\u0000/../etc/hosts'), /NUL byte/);
+  });
   test('F8: a timeout must not fail the NEXT queued command', async () => {
     const s = mk();
     await s.run('true');
