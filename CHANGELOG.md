@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Changed (fork: persistent remote shell)
+- Remote commands now run in one long-lived `bash -s` per host behind one ssh channel (`lib/remote-shell.mjs`), instead of one
+  `ssh host bash --login -c` per command. On a login node every `ssh host cmd` starts the user's login shell, and a conda init in
+  `~/.bashrc` made that cost ~1.7 s (2.9 s with `--login`) per command; the network itself was 18 ms. Measured on a real login node,
+  read-only tools, legacy -> persistent: `slurm_status` 3.7 s -> 24 ms, `resource_check` 3.7 s -> 0.25 s, `cluster_info` 22.3 s -> 0.35 s.
+  The first call pays the one-time shell start (~2 s). `bench/results/` has the numbers and the method.
+- Calls are async (`sshExec` returns a Promise). A slow remote command no longer blocks the event loop: a local-only tool answers in
+  ~2 ms while a 1 s remote call is in flight (was the full wait).
+- Framing is base64 over stdin, so quoting, heredocs and marker-looking output cannot break it. Each command runs in its own
+  `bash --noprofile --norc -c` with stdin `/dev/null` (no `cd`/variable leaks, a command that reads stdin cannot eat the next frame).
+  Where the cluster has `timeout`, a command is also killed on the remote side at its deadline. The shell closes after 10 min idle
+  (`HPC_SHELL_IDLE_MS`). The "dead master fails fast, never reconnect" rule is unchanged and runs before every (re)spawn. With no
+  ControlMaster configured, the one persistent connection replaces one new connection per command.
+- `HPC_SHELL=legacy` restores the old path. `ssh_exec` keeps the login-shell path on purpose (functions like `module`, `conda activate`).
+- Fixed: `package.json` `files` now ships `lib/`; the packaging test caught that an `npx` install would have crashed without it.
+
 ### Removed
 - Dead code with no callers since the batched poller / ControlMaster probe: `parseTimeToSeconds`, `checkJobState`, `checkJobStateAsync`, `masterAlive`, `exec` (46 lines; every reviewer flagged them, owner approved).
 

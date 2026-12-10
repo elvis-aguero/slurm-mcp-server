@@ -16,6 +16,18 @@ A zero-dependency MCP server for SLURM HPC clusters. Single file, `npx`-ready.
 - **Resource waste prevention** — checks historical usage before submitting, warns on over-allocation
 - **No Docker required** — runs directly on your machine via SSH
 
+## Persistent remote shell (this fork)
+
+By default all remote commands share one long-lived shell per host (`HPC_SHELL=persistent`). On a typical login node a plain
+`ssh host cmd` costs 1-3 s because the user's shell startup files run for every command; here that cost is paid once, then a command
+takes one network round trip. Measured on a real login node (read-only tools): `slurm_status` 3.7 s -> 24 ms, `cluster_info`
+22.3 s -> 0.35 s. See `bench/` (`npm run bench`, `bench/live.mjs`) and `bench/results/`.
+
+- `HPC_SHELL=legacy` goes back to one `ssh host bash --login -c` per command.
+- `HPC_SHELL_IDLE_MS` (default 600000) closes an idle shell; the next call reopens it.
+- `ssh_exec` always uses a login shell, so `module`, `conda activate` and aliases work there.
+- A dead ControlMaster still fails fast and is never reconnected in the background.
+
 ## Quick Start (3 steps)
 
 ### 1. Set environment variables
