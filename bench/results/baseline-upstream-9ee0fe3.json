@@ -1,0 +1,106 @@
+{
+  "date": "2026-12-10T19:12:50.956Z",
+  "node": "v26.7.0",
+  "delay_ms": 200,
+  "n_concurrent": 8,
+  "reps": 30,
+  "roundtrips": {
+    "slurm_submit": {
+      "remote": 4,
+      "probe": 8,
+      "rsync": 0,
+      "other": 0,
+      "total": 12,
+      "ok": true,
+      "remote_commands": [
+        "'sacct -u '\"'\"'u'\"'\"' -X -S 2026-12-03 -o JobID,JobName%-64,State -P -n'",
+        "'scontrol show partition -o'",
+        "'sacctmgr show qos where name=shortqos -P -n format=Name,MaxJobsPU,MaxSubmitPU,MaxTRESPU,MaxWall'",
+        "'mkdir -p '\"'\"'results/logs'\"'\"' && cat <<'\"'\"'SLURM_EOF_0794287eaa02'\"'\"' | sbatch\n#!/bin/bash\n#SBATCH --acco"
+      ]
+    },
+    "slurm_status": {
+      "remote": 2,
+      "probe": 4,
+      "rsync": 0,
+      "other": 0,
+      "total": 6,
+      "ok": true,
+      "remote_commands": [
+        "'squeue -j '\"'\"'541806'\"'\"''",
+        "'sacct -j '\"'\"'541806'\"'\"''"
+      ]
+    },
+    "slurm_logs": {
+      "remote": 3,
+      "probe": 6,
+      "rsync": 0,
+      "other": 0,
+      "total": 9,
+      "ok": true,
+      "remote_commands": [
+        "'ls '\"'\"'results/logs/slurm_541806.out'\"'\"' 2>/dev/null | head -1'",
+        "'sacct -j '\"'\"'541806'\"'\"' --format=StdOut%-200 -P -n | head -1'",
+        "'tail -n 5 '\"'\"'/home/u/proj/results/logs/slurm_541806.out'\"'\"''"
+      ]
+    },
+    "cluster_info": {
+      "remote": 7,
+      "probe": 14,
+      "rsync": 0,
+      "other": 0,
+      "total": 21,
+      "ok": true,
+      "remote_commands": [
+        "'hostname'",
+        "'sinfo -s'",
+        "'squeue -u '\"'\"'u'\"'\"''",
+        "'squeue -t PENDING -h | wc -l'",
+        "'squeue -t RUNNING -h | wc -l'",
+        "'scontrol show partition -o'",
+        "'sacctmgr show qos where name=shortqos -P -n format=Name,MaxJobsPU,MaxSubmitPU,MaxTRESPU,MaxWall'"
+      ]
+    },
+    "slurm_cancel": {
+      "remote": 1,
+      "probe": 2,
+      "rsync": 0,
+      "other": 0,
+      "total": 3,
+      "ok": true,
+      "remote_commands": [
+        "'scancel '\"'\"'541806'\"'\"' && echo \"Job 541806 cancelled\"'"
+      ]
+    },
+    "resource_check": {
+      "remote": 1,
+      "probe": 2,
+      "rsync": 0,
+      "other": 0,
+      "total": 3,
+      "ok": true,
+      "remote_commands": [
+        "'sacct -u '\"'\"'u'\"'\"' -X -S 2026-12-03 -o JobID,JobName%-64,State -P -n'"
+      ]
+    }
+  },
+  "fixed": {
+    "tool": "slurm_status",
+    "median_ms": 424.7,
+    "p95_ms": 433
+  },
+  "concurrent": {
+    "tool": "slurm_status",
+    "n": 8,
+    "wall_ms": 6789.4,
+    "single_ms": 868,
+    "serial_estimate_ms": 6943.7,
+    "speedup_vs_serial": 1
+  },
+  "blocking": {
+    "remote_delay_ms": 1000,
+    "local_tool": "workdir_get",
+    "latency_ms": 2300.8,
+    "blocked": true
+  }
+}
