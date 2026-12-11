@@ -185,6 +185,16 @@ describe('verdict', () => {
     const t = '###sacct\nsacct: error: Slurm accounting storage is disabled\n###scontrol\nJobId=7 JobName=x JobState=COMPLETED ExitCode=0:0 RunTime=00:20:00 TimeLimit=01:00:00\n';
     assert.match(d(t).headline, /COMPLETED in 00:20:00, exit 0/);
   });
+  test('live finding: a log line that starts with ### (the scheduler prolog banner ends with one) stays log text and does not cut the log short', () => {
+    const banner = '#'.repeat(79);
+    const text = ["###sacct", "###scontrol", "###exit", '{"job":"1","exit":0,"elapsed_s":3,"node":"n1"}', "###log",
+      '## SLURM PROLOG ####', '##    Job ID : 1', banner, 'slurm-mcp: job=1 node=n1 python=p modules=m cwd=/w', 'lt: host=n1 env=testyaml', 'Python 3.12.10'].join('\n');
+    const p = parseResult(text);
+    assert.deepEqual(p.log.slice(-3), ['slurm-mcp: job=1 node=n1 python=p modules=m cwd=/w', 'lt: host=n1 env=testyaml', 'Python 3.12.10']);
+    assert.ok(p.log.includes(banner));
+    assert.equal(p.exitRecord.exit, 0, 'the exit record before the log is still read');
+  });
+
   test('only a numeric job id is accepted, and paths are quoted', () => {
     assert.throws(() => buildResultCommand({ jobId: '1;rm -rf ~' }), /bad job id/);
     assert.match(buildResultCommand({ jobId: '12', logPath: "/a/it's.out", exitPath: '/a/e.json' }), /tail -n 20 '\/a\/it'"'"'s\.out'/);

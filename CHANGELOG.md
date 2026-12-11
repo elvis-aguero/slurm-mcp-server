@@ -7,10 +7,15 @@ All notable changes to this project are documented here. The format follows
 ## Unreleased
 
 ### Added
+- `slurm_submit` takes `modules` (list, loaded with `module load`) and `conda_env` (name or path, `conda activate`). They run after the site preamble and before the script. A failed module stops the job with exit 97, a failed env with exit 98, each with a clear log line.
 - `cluster_probe` (checked read-only on Oscar): read-only lookups with no shell (`modules`, `conda_envs`, `gpu_types`, `disk_quota`, `which`), so an agent can check the setup a job needs before it spends a job on it.
 
 ### Changed
 - An unknown argument gets a short reply: the bad names, a "did you mean" (`time_limit` to `time`, `gpu` to `gpus`), and the list of valid parameters. Nothing runs.
+
+### Fixed (live test on Oscar, 2026-12-11)
+- The job log in the verdict was cut after the scheduler banner. The result parser treated any log line that starts with `###` (the banner ends with one) as the start of a new section. Only the tool's own four markers start a section now. (A first guess, file-system lag, was wrong; the re-read of a short log stays as a guard.)
+- The "finished too fast to have done real work" flag is not shown while the log is incomplete.
 
 ### Fixed (beta-tester report)
 - An unknown argument is now an error. Before, the SDK dropped it and the job ran with the defaults (`time_limit`, `memory`, `gpu` were ignored; `template` in the lean list was ignored).

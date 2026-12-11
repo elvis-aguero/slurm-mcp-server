@@ -185,6 +185,8 @@ Summarize your usage over a period: job counts, compute hours, GPU jobs, peak me
 
 ---
 
+`slurm_submit` also takes `modules` (for example `["miniforge3", "cuda/12.9.0-cinr"]`) and `conda_env` (name or path). The script then starts as it would after `module load` and `conda activate` on a login node. Get the names from `cluster_probe` (`modules`, `conda_envs`).
+
 ### cluster_probe
 
 Read-only lookups that an agent would do first on a login node, with no free-form command. `what` is one of `modules` (optional `name` filter), `conda_envs`, `gpu_types` (partition, GPU type names, node counts: use the name as `gpu_type`), `disk_quota` (`checkquota` or `myquota` where one exists, plus `df` of home) or `which` (`name` required). `name` is limited to `[\w.+/-]{1,64}`. It uses a login shell, so `module` and `conda` work. An unknown parameter name on any tool is refused with the valid names and a "did you mean".

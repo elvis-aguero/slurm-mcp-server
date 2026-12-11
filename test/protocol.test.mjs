@@ -1921,6 +1921,22 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     } finally { await s.stop(); }
   });
 
+  test('modules and conda_env render as module load / conda activate after the preamble and before the script; bad names are refused', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_PREAMBLE: 'echo preamble' }) });
+    try {
+      const ok = await s.call('slurm_submit', { script: 'python train.py', modules: ['miniforge3', 'cuda/12.9.0-cinr'], conda_env: 'ml', job_name: 'envjob' });
+      assert.equal(ok.isError, false, ok.text);
+      const cmd = sbatchExecs(s).map(e => JSON.stringify(e)).join('\n');
+      const iP = cmd.indexOf('echo preamble'), iM = cmd.indexOf('module load miniforge3 cuda/12.9.0-cinr'), iC = cmd.indexOf('conda activate'), iS = cmd.indexOf('python train.py');
+      assert.ok(iP > 0 && iM > iP && iC > iM && iS > iC, 'order: preamble, module load, conda activate, script');
+      assert.match(cmd, /exit 97/); assert.match(cmd, /exit 98/);
+      for (const bad of [{ modules: ['x; rm -rf ~'] }, { modules: ['-x'] }, { conda_env: "a'b" }, { conda_env: '-n' }, { modules: Array(13).fill('a') }]) {
+        const r = await s.call('slurm_submit', { script: 'echo hi', ...bad });
+        assert.equal(r.isError, true, JSON.stringify(bad));
+      }
+    } finally { await s.stop(); }
+  });
+
   test('unknown argument: the reply names the valid parameters and the likely match', async () => {
     const s = await startServer({ env: mkEnv({}) });
     try {

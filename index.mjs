@@ -2298,6 +2298,8 @@ async function partitionLimitHints(args, timeSec) {
 // shell line of a generated script, so anything outside these shapes is
 // rejected rather than escaped.
 const RE_JOB_NAME = /^[\w.-]{1,64}$/;
+const RE_MODULE = /^(?!-)[\w.+\/-]{1,64}$/;
+const RE_CONDA_ENV = /^(?!-)[\w.+\/-]{1,200}$/;
 const RE_SLURM_NAME = /^(?!-)[\w.-]{1,64}$/;
 const RE_CONSTRAINT = /^[\w.&|()\[\]*:-]{1,128}$/;
 // RE_PARTITION is defined next to SLURM_DEFAULT_PARTITION (same whitelist).
@@ -2323,6 +2325,10 @@ function validateSubmitArgs(args) {
   if (args.qos != null && !RE_SLURM_NAME.test(String(args.qos))) errs.push(`qos "${args.qos}" must match ${RE_SLURM_NAME}`);
   if (args.gpu_type != null && !RE_SLURM_NAME.test(String(args.gpu_type))) errs.push(`gpu_type "${args.gpu_type}" must match ${RE_SLURM_NAME}`);
   if (args.gpu_type != null && !(args.gpus > 0)) errs.push('gpu_type needs gpus >= 1');
+  if (args.modules != null) {
+    if (!Array.isArray(args.modules) || args.modules.length > 12 || !args.modules.every(m => typeof m === 'string' && RE_MODULE.test(m))) errs.push(`modules must be a list of at most 12 names, each matching ${RE_MODULE} (see cluster_probe what=modules)`);
+  }
+  if (args.conda_env != null && !RE_CONDA_ENV.test(String(args.conda_env))) errs.push(`conda_env "${args.conda_env}" must be an env name or a path matching ${RE_CONDA_ENV} (see cluster_probe what=conda_envs)`);
   if (args.constraint != null && !RE_CONSTRAINT.test(String(args.constraint))) errs.push(`constraint "${args.constraint}" must match ${RE_CONSTRAINT}`);
   for (const k of ['nodes', 'ntasks']) if (args[k] != null && (!Number.isInteger(args[k]) || args[k] < 1 || args[k] > 100000)) errs.push(`${k} must be an integer from 1 to 100000`);
   if (args.cpus_per_task != null && (!Number.isInteger(args.cpus_per_task) || args.cpus_per_task < 0)) errs.push(`cpus_per_task must be a non-negative integer`);
@@ -2401,7 +2407,7 @@ const submitCore = (rawArgs) => withSubmitLock(submitLockKey(rawArgs), async () 
   if ((AGENT_MODE || lim) && hasSbatchDirective(args.script)) return refuseText('Submit rejected: the script contains #SBATCH lines. Pass resources (time, mem, gpus, cpus_per_task, array, partition) as parameters; lines inside the script are not applied.');
 
   // ---- retry guard and hard caps: before any costly query, with ONE squeue call shared by both ----
-  const specFp = fingerprint({ host: SSH_HOST, user: SSH_USER, name: args.job_name, script: args.script, partition: args.partition, time: args.time, mem: memNone ? 'none' : args.mem, cpus: args.cpus_per_task ?? null, gpus: args.gpus ?? null, array: args.array ?? null, dependency: args.dependency ?? null, account: args.account ?? null, qos: args.qos ?? null, nodes: args.nodes ?? null, ntasks: args.ntasks ?? null, constraint: args.constraint ?? null, gpuType: args.gpu_type ?? null, outputDir: args.output_dir, workdir: effectiveWorkdir() });
+  const specFp = fingerprint({ host: SSH_HOST, user: SSH_USER, name: args.job_name, script: args.script, partition: args.partition, time: args.time, mem: memNone ? 'none' : args.mem, cpus: args.cpus_per_task ?? null, gpus: args.gpus ?? null, array: args.array ?? null, dependency: args.dependency ?? null, account: args.account ?? null, qos: args.qos ?? null, nodes: args.nodes ?? null, ntasks: args.ntasks ?? null, constraint: args.constraint ?? null, gpuType: args.gpu_type ?? null, modules: args.modules ?? null, condaEnv: args.conda_env ?? null, outputDir: args.output_dir, workdir: effectiveWorkdir() });
   const requestId = args.request_id ?? specFp;
   const last = ledger.latest(SSH_HOST, requestId);
   const existing = (job, how, still) => ({ content: [{ type: 'text', text: `NOT SUBMITTED AGAIN: request ${requestId} is already job ${job}${still ? ` (${still})` : ''} (${how}). ${args.request_id ? 'Same request_id = same job.' : 'An identical submission is still active; pass force_new=true to submit anyway.'}${args.request_id && last?.fp && last.fp !== specFp ? ' ⚠ This request_id was used for a DIFFERENT request (script or resources differ); nothing new was submitted. Use a new request_id for a new request.' : ''} Check it with slurm_status ${job}, or job_result ${job} once it has finished.` }], ...(args.request_id && last?.fp && last.fp !== specFp ? { isError: true } : {}) });
@@ -2517,6 +2523,10 @@ const submitCore = (rawArgs) => withSubmitLock(submitLockKey(rawArgs), async () 
   if (HPC_PREAMBLE && args.preamble !== false && SSH_HOST === HPC_HOSTS[0]) {
     lines.push('', ...HPC_PREAMBLE.split('\n'));
   }
+  // Per-job environment, after the site preamble: `module load` and `conda activate` as one types them on a login node. A missing
+  // module or env stops the job at once with a clear line instead of a traceback ten minutes later.
+  if (args.modules?.length) lines.push('', `module load ${args.modules.join(' ')} || { echo "slurm-mcp: module load failed: ${args.modules.join(' ')}" >&2; exit 97; }`);
+  if (args.conda_env) lines.push('', `eval "$(conda shell.bash hook)" && conda activate '${args.conda_env}' || { echo "slurm-mcp: conda env not found or conda not on PATH (load a conda module first): ${args.conda_env}" >&2; exit 98; }`);
   // Template extra preamble: after the site preamble (so it can rely on the
   // loaded modules/env) and before cd, as documented in template_save.
   if (extraPreamble) lines.push('', ...extraPreamble.split('\n'));
@@ -2601,6 +2611,8 @@ server.tool('slurm_submit',
   nodes: z.number().optional().describe('Number of nodes (default 1: the whole job runs on one node unless you ask for more). --mem and the GPUs are per node, so with nodes > 1 the totals are multiplied.'),
   ntasks: z.number().optional().describe('Number of tasks (--ntasks), for MPI-style jobs. Total CPUs = ntasks x cpus_per_task. All on one node unless nodes is set.'),
   constraint: z.string().optional().describe('Node features (--constraint), e.g. "a100" or "skylake|cascade". Letters, digits, _ . - : & | ( ) [ ] *'),
+  modules: z.array(z.string()).optional().describe('Modules to load before the script, in order, e.g. ["miniforge3", "cuda/12.9.0-cinr"] (names from cluster_probe what=modules). The job stops with exit 97 if one fails.'),
+  conda_env: z.string().optional().describe('Conda env name or path to activate, e.g. "ml" (from cluster_probe what=conda_envs). Load a conda module first if conda is not on the PATH. The job stops with exit 98 if it fails.'),
   gpu_type: z.string().optional().describe('GPU model for --gres, e.g. "a100" gives --gres=gpu:a100:<gpus>. Needs gpus >= 1. Names are cluster-specific: see cluster_info / sinfo -o %G.'),
 }, async (args) => {
   const { wait_s, ...submitArgs } = args;
