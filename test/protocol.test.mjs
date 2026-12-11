@@ -164,9 +164,9 @@ describe('normal scenario', async () => {
       assert.equal(r.isError, true, command); assert.match(r.text, /^BLOCKED:/);
     }
   });
-  test('tools/list returns 30 tools (HPC_TOOLS=full)', async () => {
+  test('tools/list returns 29 tools (HPC_TOOLS=full)', async () => {
     const r = await s.rpc('tools/list', {});
-    assert.equal(r.result.tools.length, 30);
+    assert.equal(r.result.tools.length, 29);
     for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'job_result', 'job_wait', 'guide']) {
       assert.ok(r.result.tools.some(t => t.name === n), n);
     }
@@ -2049,8 +2049,8 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       const r = await lean.rpc('tools/list', {});
       const names = r.result.tools.map(t => t.name);
       for (const hidden of ['terminal_start', 'terminal_exec', 'ssh_interactive', 'template_save', 'template_list', 'resource_report', 'slurm_watches']) assert.ok(!names.includes(hidden), `${hidden} should be hidden`);
-      for (const kept of ['slurm_submit', 'job_run', 'job_wait', 'job_result', 'slurm_cancel', 'cluster_snapshot', 'sync_files', 'guide']) assert.ok(names.includes(kept), `${kept} should be listed`);
-      assert.equal(names.length, 20);
+      for (const kept of ['slurm_submit', 'job_wait', 'job_result', 'slurm_cancel', 'cluster_snapshot', 'sync_files', 'guide']) assert.ok(names.includes(kept), `${kept} should be listed`);
+      assert.equal(names.length, 19);
       for (const t of r.result.tools) assert.equal(typeof t.annotations?.readOnlyHint, 'boolean', `${t.name} has no readOnlyHint`);
       const hint = (n) => r.result.tools.find(t => t.name === n).annotations;
       assert.equal(hint('job_result').readOnlyHint, true); assert.equal(hint('job_wait').readOnlyHint, true);
@@ -2064,27 +2064,87 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     } finally { await full.stop(); }
   });
 
-  test('job_run: submit and wait in one call; a refused submit passes through; the same request_id waits on the same job', async () => {
+  test('slurm_submit wait_s: submit and wait in one call; same request_id waits on the same job; every submit option still works', async () => {
     const s = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '100' }) });
     try {
       await s.call('workdir_set', { path: ROOT_R });
-      const r = await s.call('job_run', { script: 'echo hi', job_name: 'jr1', request_id: 'jr-1', timeout_s: 10 });
+      const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'jr1', request_id: 'jr-1', wait_s: 10 });
       assert.equal(r.isError, false, r.text);
       assert.match(r.text, /^Submitted: job 541806\.\n=== job 541806 result ===\nVerdict: COMPLETED/);
       assert.equal(execs(s).filter(e => /\| sbatch/.test(e.cmd)).length, 1);
-      const again = await s.call('job_run', { script: 'echo hi', job_name: 'jr1', request_id: 'jr-1', timeout_s: 10 });
+      const again = await s.call('slurm_submit', { script: 'echo hi', job_name: 'jr1', request_id: 'jr-1', wait_s: 10 });
       assert.match(again.text, /^Already submitted \(same request_id\): job 541806\./);
       assert.equal(execs(s).filter(e => /\| sbatch/.test(e.cmd)).length, 1, 'no second sbatch');
-      const bad = await s.call('job_run', { script: 'echo hi', job_name: 'bad name!', timeout_s: 5 });
+      // a request_id that names a DIFFERENT request: the refusal comes back whole, and nothing is waited on
+      const diff = await s.call('slurm_submit', { script: 'echo different', job_name: 'jr1', request_id: 'jr-1', wait_s: 10 });
+      assert.match(diff.text, /NOT SUBMITTED AGAIN[\s\S]*DIFFERENT request/); assert.doesNotMatch(diff.text, /=== job .* result ===/);
+      // options that a copy of the schema would have dropped
+      const full = await s.call('slurm_submit', { script: 'echo hi', job_name: 'jr3', array: '1-5', dependency: 'afterok:1', qos: 'high', nodes: 2, force_new: true, wait_s: 10 });
+      assert.equal(full.isError, false, full.text);
+      const c = execs(s).map(e => e.cmd).filter(x => /\| sbatch/.test(x)).at(-1);
+      for (const l of ['#SBATCH --array=1-5', '#SBATCH --dependency=afterok:1', '#SBATCH --qos=high', '#SBATCH --nodes=2']) assert.ok(c.includes(`\n${l}\n`), l);
+      // a bad wait is refused BEFORE anything is submitted
+      const before = execs(s).filter(e => /\| sbatch/.test(e.cmd)).length;
+      for (const w of [0, 601, -1]) { const b = await s.call('slurm_submit', { script: 'echo hi', job_name: 'jr4', wait_s: w }); assert.equal(b.isError, true, `wait_s ${w}`); assert.match(b.text, /wait_s must be a number from 1 to 600\. Nothing was submitted/); }
+      assert.equal(execs(s).filter(e => /\| sbatch/.test(e.cmd)).length, before);
+      const bad = await s.call('slurm_submit', { script: 'echo hi', job_name: 'bad name!', wait_s: 5 });
       assert.equal(bad.isError, true); assert.match(bad.text, /Submit rejected/);
     } finally { await s.stop(); }
     const gate = join(mkdtempSync(join(tmpdir(), 'run-gate-')), 'go');
     const t = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '100', FAKE_RUNNING_UNTIL: gate }) });
     try {
       await t.call('workdir_set', { path: ROOT_R });
-      const r = await t.call('job_run', { script: 'sleep 99', job_name: 'jr2', timeout_s: 1 });
+      const r = await t.call('slurm_submit', { script: 'sleep 99', job_name: 'jr2', wait_s: 1 });
       assert.match(r.text, /^Submitted: job 541806\.\nSTILL NOT FINISHED after 1 s: job 541806: RUNNING[\s\S]*job_wait 541806 again/);
     } finally { await t.stop(); }
+  });
+
+  test('round 5: lean mode lists the template parameter only with HPC_TOOLS=full; no listed tool points at a hidden one', async () => {
+    const lean = await startServer({ env: mkEnv({ HPC_TOOLS: '' }) });
+    try {
+      const r = await lean.rpc('tools/list', {});
+      const sub = r.result.tools.find(t => t.name === 'slurm_submit');
+      assert.ok(!('template' in sub.inputSchema.properties), 'template param hidden in lean mode');
+      assert.ok('wait_s' in sub.inputSchema.properties);
+      const hidden = ['slurm_watches', 'template_list', 'template_save', 'terminal_start', 'resource_report'];
+      for (const t of r.result.tools) for (const h of hidden) assert.ok(!JSON.stringify(t).includes(h), `${t.name} mentions the hidden tool ${h}`);
+    } finally { await lean.stop(); }
+  });
+
+  test('round 5: the array verdict names the failed tasks; waiting on one task keeps the array watch; cancel and results name the cluster when there are several', async () => {
+    const a = await startServer({ scenario: 'array', env: mkEnv({ HPC_WAIT_POLL_MS: '100', FAKE_ARRAY_FAIL: '1', HPC_HOST: 'fake,other' }) });
+    try {
+      await a.call('workdir_set', { path: ROOT_R });
+      await a.call('slurm_submit', { script: 'echo hi', job_name: 'arr', array: '1-2' });
+      const one = await a.call('job_wait', { job_id: '541822_1', timeout_s: 10 });
+      assert.match(one.text, /^=== job 541822_1 finished ===\nVerdict: 1 ok \/ 0 failed of 1 tasks$/, one.text);
+      assert.match((await a.call('slurm_watches', {})).text, /541822/, 'the array watch survives a wait on one of its tasks');
+      const r = await a.call('job_wait', { job_id: '541822', timeout_s: 10 });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /Verdict: 1 ok \/ 1 failed \(FAILED×1\) of 2 tasks\nFailed tasks: 2 FAILED\n⚠[\s\S]*job_result 541822_<task number>/);
+      assert.match((await a.call('slurm_cancel', { job_id: '12345' })).text, /Job 12345 cancelled \(on fake\)/);
+      assert.match((await a.call('job_result', { job_id: '541806' })).text, /=== job 541806 result \(on fake\) ===/);
+    } finally { await a.stop(); }
+  });
+
+  test('round 5: a job this tool submitted is never declared unknown while accounting lags', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '50', HPC_WAIT_ABSENT_MS: '100', FAKE_SACCT_MISSING: '541806' }) });
+    try {
+      await s.call('workdir_set', { path: ROOT_R });
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'lag' });
+      const r = await s.call('job_wait', { job_id: '541806', timeout_s: 2 });
+      assert.notEqual(r.isError, true, r.text); assert.match(r.text, /STILL NOT FINISHED after [12] s: job 541806: not yet reported/);
+    } finally { await s.stop(); }
+  });
+
+  test('round 5: a failed sbatch shows what sbatch said before anything else', async () => {
+    const s = await startServer({ scenario: 'sbatch_fail', env: mkEnv() });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi\necho second line', job_name: 'sf' });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /^Submit failed: sbatch: error: /, r.text.slice(0, 200));
+      assert.ok(!r.text.slice(0, 300).includes('#SBATCH'), 'the script is not echoed before the cause');
+    } finally { await s.stop(); }
   });
 
   test('job_wait in agent mode refuses a job this tool did not submit', async () => {

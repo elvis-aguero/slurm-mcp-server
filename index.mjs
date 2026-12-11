@@ -1596,16 +1596,12 @@ const SKIP_DRAIN_TOOLS = new Set(['slurm_watches']);
 const _origTool = server.tool.bind(server);
 // HPC_TOOLS=full lists every tool; the default (lean) leaves out the human-driven tmux login and rarely needed ones.
 const FULL_TOOLS = String(process.env.HPC_TOOLS || '').toLowerCase() === 'full';
-const toolHandlers = new Map(); // the un-wrapped handler of each tool, so job_run can call slurm_submit directly
-const toolSchemas = new Map();
 server.tool = function(...toolArgs) {
   const toolName = typeof toolArgs[0] === 'string' ? toolArgs[0] : '';
   if (AGENT_MODE && AGENT_DENIED_TOOLS.has(toolName)) return undefined; // not registered: not listed, not callable
   if (!FULL_TOOLS && LEAN_HIDDEN.has(toolName)) return undefined;
   const handlerIdx = toolArgs.findIndex(a => typeof a === 'function');
   if (handlerIdx >= 0) {
-    toolHandlers.set(toolName, toolArgs[handlerIdx]);
-    if (handlerIdx >= 3) toolSchemas.set(toolName, toolArgs[handlerIdx - 1]);
     if (TOOL_ANNOTATIONS[toolName]) toolArgs.splice(handlerIdx, 0, { ...TOOL_ANNOTATIONS[toolName] });
   }
   const handlerIdx2 = toolArgs.findIndex(a => typeof a === 'function');
@@ -2307,6 +2303,13 @@ function validateSubmitArgs(args) {
   return errs;
 }
 
+// What sbatch said, first. The error message of a failed ssh command also carries the whole command (here: the rendered script),
+// which buried the cause at the bottom.
+function sbatchCause(err) {
+  const stderr = String(err?.stderr ?? '').trim();
+  return (stderr || String(err?.message ?? err)).slice(0, 1500);
+}
+
 // sbatch rejected the GPU request: the default gpus=1 (SLURM_DEFAULT_GPUS)
 // writes "--gres=gpu:1", which CPU-only sites refuse. Only sbatch's own stderr
 // is inspected — the error message also echoes the whole script, which
@@ -2318,31 +2321,10 @@ function gresHint(err) {
     : '';
 }
 
-server.tool('slurm_submit',
-  'Submit a SLURM batch job built from a command string. Pass request_id so a retry is safe. In agent mode the work area defaults to HPC_AGENT_ROOT. Auto-registers a completion watch: when the job (or, for arrays, EVERY task) finishes, a notification with an ok/failed tally is prepended to your next tool result — never poll with ssh loops. ' +
-  'For many independent chunks use `array` (e.g. "1-20" or "1-100%10"; each task reads $SLURM_ARRAY_TASK_ID; logs go to slurm_<jobid>_<task>.out). ' +
-  'Chain jobs with `dependency` (e.g. "afterok:12345"). Checks past resource usage, and appends ⚠️ hints (non-blocking) when the partition has a per-user cap that will serialize your jobs or reject the request (gpus/mem/time over the cap).', {
-  script: z.string().describe('Main command(s) to run inside the job'),
-  job_name: z.string().optional().describe('Job name, [A-Za-z0-9_.-]{1,64} (default: slurm-job)'),
-  partition: z.string().optional().describe(`Partition (default: ${DEFAULT_PARTITIONS.join(' / ')}${DEFAULT_PARTITIONS.length > 1 ? ' per cluster, HPC_HOST order' : ''}). Use cluster_info to see per-user caps; small debug partitions often allow 1 job at a time — for parallel chunks pick a partition without a per-user cap.`),
-  gpus: z.number().optional().describe(`Number of GPUs (default: ${DEFAULT_GPUS_LIST.join(' / ')}${DEFAULT_GPUS_LIST.length > 1 ? ' per cluster, HPC_HOST order' : ''}; 0 = no --gres line). Some sites reject 0 (every job must request ≥1 GPU).`),
-  mem: z.string().optional().describe('Memory, e.g. 4G / 512M (default: 4G)'),
-  time: z.string().optional().describe('Time limit: M, M:S, H:M:S, D-H, D-H:M or D-H:M:S (default: 00:15:00)'),
-  cpus_per_task: z.number().optional().describe('CPUs per task (default 1)'),
-  output_dir: z.string().optional().describe('Log output dir (default: results/logs, under the workdir if set). Avoid /tmp — it is node-local.'),
-  array: z.string().optional().describe('SLURM array spec: "1-10", "1,3,5-7", "1-100%5" (%N = max concurrent tasks). Each task gets $SLURM_ARRAY_TASK_ID.'),
-  dependency: z.string().optional().describe('SLURM dependency, e.g. "afterok:12345", "afterany:12345_2", "singleton"'),
-  template: z.string().optional().describe('Name of saved template to use as defaults (see template_list); unknown names are an error'),
-  preamble: z.boolean().optional().default(true).describe('Include HPC_PREAMBLE (module loads/conda env) in the job script. Set false for generic jobs that do not need the project environment.'),
-  request_id: z.string().optional().describe('Idempotency key [A-Za-z0-9_.-]{1,64}. Submitting again with the same request_id returns the existing job instead of a second one. Pass one on every submit: a retry after a lost answer is then safe.'),
-  force_new: z.boolean().optional().describe('Submit even if an identical job is still active (a retry guard is on by default).'),
-  account: z.string().optional().describe('Slurm account to charge, for this job only (default: SLURM_ACCOUNT). Needed on clusters with several allocations (ACCESS). With caps or agent mode it must be listed in HPC_LIMITS "accounts" or in SLURM_ACCOUNT.'),
-  qos: z.string().optional().describe('Slurm QOS. With caps or agent mode it must be listed in HPC_LIMITS "qos".'),
-  nodes: z.number().optional().describe('Number of nodes (default 1: the whole job runs on one node unless you ask for more). --mem and the GPUs are per node, so with nodes > 1 the totals are multiplied.'),
-  ntasks: z.number().optional().describe('Number of tasks (--ntasks), for MPI-style jobs. Total CPUs = ntasks x cpus_per_task. All on one node unless nodes is set.'),
-  constraint: z.string().optional().describe('Node features (--constraint), e.g. "a100" or "skylake|cascade". Letters, digits, _ . - : & | ( ) [ ] *'),
-  gpu_type: z.string().optional().describe('GPU model for --gres, e.g. "a100" gives --gres=gpu:a100:<gpus>. Needs gpus >= 1. Names are cluster-specific: see cluster_info / sinfo -o %G.'),
-}, (rawArgs) => withSubmitLock(submitLockKey(rawArgs), async () => {
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const WAIT_MAX_S = 600;
+
+const submitCore = (rawArgs) => withSubmitLock(submitLockKey(rawArgs), async () => {
   // Defaults — template values override these, user explicit values override template
   const DEFAULTS = { job_name: 'slurm-job', partition: defaultPartition(), gpus: defaultGpus(), mem: '4G', time: '00:15:00', output_dir: 'results/logs' };
   // Apply template, then user values, on top of defaults
@@ -2551,7 +2533,7 @@ server.tool('slurm_submit',
       const arrayNote = args.array ? ` (array ${args.array}: notifies once ALL tasks finish, with an ok/failed tally)` : '';
       const watchNote = watchErr
         ? `\n⚠️ The job IS queued (do not resubmit), but watch registration failed: ${watchErr} — check it with slurm_status ${jobId}.`
-        : `\n👁️ Watch registered: job ${jobId}${arrayNote}, est. ${estMin}min — completion auto-notifies on the next tool call (or check slurm_watches). Do NOT poll with ssh loops.`;
+        : `\n👁️ Watch registered: job ${jobId}${arrayNote}, est. ${estMin}min — completion auto-notifies on the next tool call, or call job_wait ${jobId} to wait for it. Do NOT poll with ssh loops.`;
       return { content: [{ type: 'text', text: out + watchNote + idNote + limitHints + resourceInfo + workdirHint + '\n\n' + await snapshotText(jobId) }] };
     }
     return { content: [{ type: 'text', text: out + limitHints + resourceInfo + workdirHint }] };
@@ -2560,9 +2542,55 @@ server.tool('slurm_submit',
     const definitive = typeof e?.status === 'number' && e.status !== 255 && !e?.timedOut && !e?.dead;
     if (definitive) { try { ledger.add({ host: SSH_HOST, user: SSH_USER, tag: TAG, requestId, status: 'failed', fp: specFp }); } catch { /* best effort */ } }
     const unknown = definitive ? '' : `\n⚠ Outcome unknown: the job may or may not have been created. Call slurm_submit again with the identical arguments (request_id ${requestId}): an active job is found by its --comment, and a blind duplicate is refused. Do not change the request_id.`;
-    return { content: [{ type: 'text', text: `Submit failed: ${String(e?.message ?? e)}${gresHint(e)}${limitHints}${unknown}` }], isError: true };
+    return { content: [{ type: 'text', text: `Submit failed: ${sbatchCause(e)}${gresHint(e)}${limitHints}${unknown}` }], isError: true };
   }
-}));
+});
+
+server.tool('slurm_submit',
+  'Submit a SLURM batch job built from a command string. Pass request_id so a retry is safe. In agent mode the work area defaults to HPC_AGENT_ROOT. Auto-registers a completion watch: when the job (or, for arrays, EVERY task) finishes, a notification with an ok/failed tally is prepended to your next tool result — never poll with ssh loops. ' +
+  'For many independent chunks use `array` (e.g. "1-20" or "1-100%10"; each task reads $SLURM_ARRAY_TASK_ID; logs go to slurm_<jobid>_<task>.out). ' +
+  'Chain jobs with `dependency` (e.g. "afterok:12345"). Checks past resource usage, and appends ⚠️ hints (non-blocking) when the partition has a per-user cap that will serialize your jobs or reject the request (gpus/mem/time over the cap).', {
+  script: z.string().describe('Main command(s) to run inside the job'),
+  job_name: z.string().optional().describe('Job name, [A-Za-z0-9_.-]{1,64} (default: slurm-job)'),
+  partition: z.string().optional().describe(`Partition (default: ${DEFAULT_PARTITIONS.join(' / ')}${DEFAULT_PARTITIONS.length > 1 ? ' per cluster, HPC_HOST order' : ''}). Use cluster_info to see per-user caps; small debug partitions often allow 1 job at a time — for parallel chunks pick a partition without a per-user cap.`),
+  gpus: z.number().optional().describe(`Number of GPUs (default: ${DEFAULT_GPUS_LIST.join(' / ')}${DEFAULT_GPUS_LIST.length > 1 ? ' per cluster, HPC_HOST order' : ''}; 0 = no --gres line). Some sites reject 0 (every job must request ≥1 GPU).`),
+  mem: z.string().optional().describe('Memory, e.g. 4G / 512M (default: 4G)'),
+  time: z.string().optional().describe('Time limit: M, M:S, H:M:S, D-H, D-H:M or D-H:M:S (default: 00:15:00)'),
+  cpus_per_task: z.number().optional().describe('CPUs per task (default 1)'),
+  output_dir: z.string().optional().describe('Log output dir (default: results/logs, under the workdir if set). Avoid /tmp — it is node-local.'),
+  array: z.string().optional().describe('SLURM array spec: "1-10", "1,3,5-7", "1-100%5" (%N = max concurrent tasks). Each task gets $SLURM_ARRAY_TASK_ID.'),
+  dependency: z.string().optional().describe('SLURM dependency, e.g. "afterok:12345", "afterany:12345_2", "singleton"'),
+  ...(FULL_TOOLS ? { template: z.string().optional().describe('Name of saved template to use as defaults (see template_list); unknown names are an error') } : {}),
+  preamble: z.boolean().optional().default(true).describe('Include HPC_PREAMBLE (module loads/conda env) in the job script. Set false for generic jobs that do not need the project environment.'),
+  request_id: z.string().optional().describe('Idempotency key [A-Za-z0-9_.-]{1,64}. Submitting again with the same request_id returns the existing job instead of a second one. Pass one on every submit: a retry after a lost answer is then safe.'),
+  force_new: z.boolean().optional().describe('Submit even if an identical job is still active (a retry guard is on by default).'),
+  wait_s: z.number().optional().describe(`Wait for the job in this same call, up to this many seconds (1-${WAIT_MAX_S}), then return its verdict and last log lines. Use it for short jobs. If the job is still running when the wait ends, the reply says so: call job_wait with the id. Without wait_s the call returns at once.`),
+  account: z.string().optional().describe('Slurm account to charge, for this job only (default: SLURM_ACCOUNT). Needed on clusters with several allocations (ACCESS). With caps or agent mode it must be listed in HPC_LIMITS "accounts" or in SLURM_ACCOUNT.'),
+  qos: z.string().optional().describe('Slurm QOS. With caps or agent mode it must be listed in HPC_LIMITS "qos".'),
+  nodes: z.number().optional().describe('Number of nodes (default 1: the whole job runs on one node unless you ask for more). --mem and the GPUs are per node, so with nodes > 1 the totals are multiplied.'),
+  ntasks: z.number().optional().describe('Number of tasks (--ntasks), for MPI-style jobs. Total CPUs = ntasks x cpus_per_task. All on one node unless nodes is set.'),
+  constraint: z.string().optional().describe('Node features (--constraint), e.g. "a100" or "skylake|cascade". Letters, digits, _ . - : & | ( ) [ ] *'),
+  gpu_type: z.string().optional().describe('GPU model for --gres, e.g. "a100" gives --gres=gpu:a100:<gpus>. Needs gpus >= 1. Names are cluster-specific: see cluster_info / sinfo -o %G.'),
+}, async (args) => {
+  const { wait_s, ...submitArgs } = args;
+  // Checked BEFORE anything is submitted: a bad wait must not leave a job behind with an error on top.
+  if (wait_s != null && !(Number.isFinite(wait_s) && wait_s >= 1 && wait_s <= WAIT_MAX_S)) return refuseText(`Submit rejected: wait_s must be a number from 1 to ${WAIT_MAX_S}. Nothing was submitted.`);
+  const sub = await submitCore(submitArgs);
+  if (wait_s == null || sub?.isError) return sub;
+  const text = sub?.content?.[0]?.text ?? '';
+  const fresh = /Submitted batch job (\d+)/.exec(text);
+  const again = /request \S+ is already job (\d+)/.exec(text);
+  const m = fresh || again;
+  if (!m) return sub;
+  // The id names a job that is NOT what was asked for (same request_id, different request): say so, do not wait on it.
+  if (again && /DIFFERENT request/.test(text)) return sub;
+  const jid = m[1];
+  const warn = text.split('\n').filter((l) => /^⚠/.test(l));
+  const waited = await waitForJob(jid, wait_s).catch((e) => refuseText(`Submitted job ${jid}, but the wait failed: ${briefSshError(e)}. The job is queued: call job_wait ${jid}.`));
+  const lead = `${fresh ? 'Submitted' : 'Already submitted (same request_id)'}: job ${jid}.${warn.length ? `\n${warn.join('\n')}` : ''}\n`;
+  waited.content = [{ type: 'text', text: lead + (waited.content?.[0]?.text ?? '') }, ...(waited.content ?? []).slice(1)];
+  return waited;
+});
 
 server.tool('slurm_cancel', 'Cancel a SLURM job, a single array task, or a range of array tasks', {
   job_id: z.string().describe('Job ID "12345" (whole job / whole array), hetjob component "12345+1", array task "12345_3", or task range "12345_[1-5]"'),
@@ -2577,7 +2605,7 @@ server.tool('slurm_cancel', 'Cancel a SLURM job, a single array task, or a range
     // leaves the rest running and the watch reports them when all finish.
     // Scoped to the active cluster: the same id may exist on another one.
     try { removeWatch(jid, SSH_HOST); } catch (err) { logDebug(`removeWatch(${jid}) failed: ${err.message}`); }
-    return { content: [{ type: 'text', text: out }] };
+    return { content: [{ type: 'text', text: HPC_HOSTS.length > 1 ? `${out} (on ${SSH_HOST})` : out }] };
   } catch (e) {
     return { content: [{ type: 'text', text: `Cancel failed: ${String(e?.message ?? e)}` }], isError: true };
   }
@@ -2763,7 +2791,7 @@ server.tool('slurm_submit_file', 'Submit an existing .slurm/.sh script file on H
     }
     return { content: [{ type: 'text', text: out }] };
   } catch (e) {
-    return { content: [{ type: 'text', text: `Submit failed: ${String(e?.message ?? e)}${gresHint(e)}` }], isError: true };
+    return { content: [{ type: 'text', text: `Submit failed: ${sbatchCause(e)}${gresHint(e)}` }], isError: true };
   }
 });
 
@@ -2783,7 +2811,8 @@ async function jobResultText(jid) {
   const exitPath = rec?.outputDir ? exitRecordPath(rec.outputDir, jid) : null;
   const out = await sshExec(buildResultCommand({ jobId: jid, logPath, exitPath }), 20000);
   const r = diagnose(parseResult(out), { jobId: jid, logExpected: !!logPath, exitExpected: !!rec });
-  return r.text + (logPath ? '' : `\nLog path unknown for this job: use slurm_logs ${jid}.`);
+  const text = HPC_HOSTS.length > 1 ? r.text.replace(`=== job ${jid} result ===`, `=== job ${jid} result (on ${SSH_HOST}) ===`) : r.text;
+  return text + (logPath ? '' : `\nLog path unknown for this job: use slurm_logs ${jid}.`);
 }
 
 server.tool('job_result', 'Verdict for a finished job in one call: exit code and reason (TIMEOUT, OUT_OF_MEMORY, killed by a signal, node failure), runtime and memory used vs requested, the exit record the job wrote, and the last log lines, with ⚠ flags for jobs that "completed" but probably did nothing (finished in seconds, empty log, an error in the log tail). Read-only. Call it when a job finishes, before trusting its output.', {
@@ -2799,19 +2828,18 @@ server.tool('job_result', 'Verdict for a finished job in one call: exit code and
   }
 });
 
-const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
-const WAIT_MAX_S = 600;
 
 async function waitForJob(jid, timeoutS) {
   const t = Number(timeoutS ?? 45);
-  if (!Number.isFinite(t) || t < 1) return refuseText(`job_wait: timeout_s must be a number from 1 to ${WAIT_MAX_S}`);
+  if (!Number.isFinite(t) || t < 1 || t > WAIT_MAX_S) return refuseText(`job_wait: timeout_s must be a number from 1 to ${WAIT_MAX_S}`);
   const host = SSH_HOST; // job ids repeat across clusters: every poll and the verdict must go to the cluster this call started on
   const switched = () => (SSH_HOST !== host ? refuseText(`job_wait stopped: the active cluster changed from ${host} to ${SSH_HOST} during the wait. Job ${jid} is on ${host}: switch back, then call job_wait again.`) : null);
   const t0 = Date.now();
-  const deadline = t0 + Math.min(t, WAIT_MAX_S) * 1000;
+  const deadline = t0 + t * 1000;
   const stepMs = Number(process.env.HPC_WAIT_POLL_MS) || 3000; // first poll interval; grows to 10x
   const absentMs = Number(process.env.HPC_WAIT_ABSENT_MS) || 20000;
-  let delay = stepMs; let errors = 0; let unseen = 0; let sum = null; let queued = null; let lastErr = null; let noAcct = false;
+  let delay = stepMs; let errors = 0; let unseen = 0; let sum = null; let queued = null; let lastErr = null; let noAcct = false; let lastUnits = null;
+  const known = ledger.owns(host, jid); // a job this tool submitted exists: accounting lag must never turn it into "unknown job"
   for (;;) {
     { const sw = switched(); if (sw) return sw; }
     sum = null; queued = null;
@@ -2819,7 +2847,7 @@ async function waitForJob(jid, timeoutS) {
       if (!noAcct) {
         const out = await sshExec(`sacct -j ${jid} -X --format=JobID%-20,State -P -n`, 15000, { maxBuffer: SACCT_MAX_BUFFER });
         const units = [...aggregateSacctRows(out).values()][0];
-        if (units && units.size) sum = summarizeJobRows(units);
+        if (units && units.size) { sum = summarizeJobRows(units); lastUnits = units; }
       }
       if (!sum) { // accounting lags behind sbatch, or this site has none: the queue answers for a job that is still active
         try {
@@ -2832,13 +2860,13 @@ async function waitForJob(jid, timeoutS) {
       const txt = `${e?.stderr ?? ''}${e?.message ?? ''}`;
       if (!noAcct && SACCT_UNAVAILABLE_RE.test(txt)) { noAcct = true; continue; } // no accounting here: use the queue from now on
       lastErr = briefSshError(e);
-      if (++errors >= 6) return refuseText(`job_wait: the cluster could not be queried 6 times in a row (${lastErr}). The job may still be running: check slurm_status ${jid}.`);
+      if (++errors >= 6) return refuseText(`job_wait: the cluster could not be queried 6 times in a row (${lastErr}). The job may still be running.${/master|reconnect|connection/i.test(lastErr) ? '' : ` Check slurm_status ${jid}.`}`);
     }
     if (sum?.allDone) break;
     if (noAcct && !queued && !lastErr) break; // no accounting, and the queue no longer lists the job: it has ended
     if (!sum && !queued && !lastErr) {
       // Not in accounting and not in the queue. Right after sbatch that is lag; after a while it means "unknown job".
-      if (++unseen >= 4 && Date.now() - t0 >= absentMs) return refuseText(`job_wait: neither Slurm accounting nor the queue knows job ${jid} on ${host}. It may not exist on this cluster: check slurm_status ${jid}.`);
+      if (++unseen >= 4 && !known && Date.now() - t0 >= absentMs) return refuseText(`job_wait: neither Slurm accounting nor the queue knows job ${jid} on ${host}. It may not exist on this cluster: check slurm_status ${jid}.`);
     } else unseen = 0;
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
@@ -2849,11 +2877,15 @@ async function waitForJob(jid, timeoutS) {
     delay = Math.min(delay * 1.5, stepMs * 10);
   }
   { const sw = switched(); if (sw) return sw; }
-  try { removeWatch(baseJobId(jid), host); } catch { /* the watch notice would only repeat what this call returns */ }
+  // Only a whole job or array ends its watch: waiting on one array task must not silence the notice for the others.
+  if (/^\d+$/.test(jid)) { try { removeWatch(jid, host); } catch { /* the watch notice would only repeat what this call returns */ } }
   if (sum?.isArray) {
     const kinds = [...sum.failedKinds].map(([k, n]) => `${k}×${n}`).join(', ');
     const bad = sum.failed > 0;
-    return { content: [{ type: 'text', text: `=== array ${jid} finished ===\nVerdict: ${sum.ok} ok / ${sum.failed} failed${kinds ? ` (${kinds})` : ''} of ${sum.total} tasks${bad ? `\n⚠ some tasks did not complete: call job_result ${jid}_<task> for each failed task (slurm_status ${jid} lists them).` : `\nEach task still needs a look: job_result ${jid}_<task> checks one for "completed but did nothing".`}` }], ...(bad ? { isError: true } : {}) };
+    const failedTasks = [...(lastUnits ?? [])].filter(([, st]) => isTerminalState(st) && baseState(st) !== 'COMPLETED').map(([k, st]) => `${k} ${baseState(st)}`);
+    const shown = failedTasks.slice(0, 15).join(', ') + (failedTasks.length > 15 ? `, ... (${failedTasks.length - 15} more)` : '');
+    const single = jid.includes('_');
+    return { content: [{ type: 'text', text: `=== ${single ? 'job' : 'array'} ${jid} finished ===\nVerdict: ${sum.ok} ok / ${sum.failed} failed${kinds ? ` (${kinds})` : ''} of ${sum.total} tasks${bad ? `\nFailed tasks: ${shown}\n⚠ some tasks did not complete: call job_result ${jid}_<task number> for the reason (exit code, memory, log tail).` : (single ? '' : `\nEach task still needs a look: job_result ${jid}_<task number> checks one for "completed but did nothing".`)}` }], ...(bad ? { isError: true } : {}) };
   }
   return { content: [{ type: 'text', text: await jobResultText(jid) }] };
 }
@@ -2869,32 +2901,6 @@ server.tool('job_wait', `Block until a job has finished, then return its verdict
     return await waitForJob(jid, args.timeout_s);
   } catch (e) {
     return refuseText(`job_wait failed: ${briefSshError(e)}`);
-  }
-});
-
-// Submit and wait in one call: for short jobs (a debug run, a quick check) this is the nearest thing to running a command on a compute node.
-// Only the everyday parameters (arrays, dependencies, templates, qos, nodes... stay in slurm_submit): a second full copy of that schema would cost more context than it saves.
-const RUN_PARAMS = { script: 'Command(s) to run in the job', job_name: 'Job name', partition: 'Partition', gpus: 'GPUs (0 = none)', gpu_type: 'GPU model, e.g. a100 (needs gpus >= 1)', mem: 'Memory, e.g. 8G', time: 'Time limit, e.g. 00:10:00', cpus_per_task: 'CPUs', account: 'Account to charge', request_id: 'Idempotency key: the same id never submits twice', output_dir: 'Log directory' };
-server.tool('job_run', `Submit a job and wait for it in ONE call, then return its verdict and the last log lines. Same caps, retry safety and ownership rules as slurm_submit (use slurm_submit for arrays, dependencies, qos, nodes). If the job is still running when the wait ends, it says so and the job is unaffected: call job_wait with the id.`, {
-  ...Object.fromEntries(Object.entries(RUN_PARAMS).map(([k, d]) => [k, toolSchemas.get('slurm_submit')[k].describe(d)])),
-  timeout_s: z.number().optional().describe(`Longest wait, 1-${WAIT_MAX_S} seconds (default 45)`),
-}, async (args) => {
-  try {
-    const { timeout_s, ...submitArgs } = args;
-    const sub = await toolHandlers.get('slurm_submit')(submitArgs);
-    const text = sub?.content?.[0]?.text ?? '';
-    const fresh = /Submitted batch job (\d+)/.exec(text);
-    const again = /request \S+ is already job (\d+)/.exec(text);
-    const m = fresh || again;
-    if (sub?.isError || !m) return sub;
-    const jid = m[1];
-    const warn = text.split('\n').filter((l) => /^⚠/.test(l));
-    const waited = await waitForJob(jid, timeout_s);
-    const head = `${fresh ? 'Submitted' : 'Already submitted (same request_id)'}: job ${jid}.${warn.length ? `\n${warn.join('\n')}` : ''}\n`;
-    waited.content = [{ type: 'text', text: head + (waited.content?.[0]?.text ?? '') }, ...(waited.content ?? []).slice(1)];
-    return waited;
-  } catch (e) {
-    return refuseText(`job_run failed: ${briefSshError(e)}`);
   }
 });
 

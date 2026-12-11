@@ -5,15 +5,17 @@
 1. **Connect**: Ensure SSH is connected (`ssh_status` to check)
 2. **Set workdir**: `workdir_set` to your project directory
 3. **Upload code**: Write locally, `sync_files` upload
-4. **Check resources**: `resource_check` before submitting
-5. **Submit**: `slurm_submit` with appropriate resources
-6. **Monitor**: Jobs are auto-watched; check with `slurm_watches`
+4. **Look first**: `cluster_snapshot` shows what is running, the pool and your usage
+5. **Submit**: `slurm_submit` with appropriate resources. Always pass a `request_id`: a retry then never submits twice. Add `wait_s` (for example 120) to wait for a short job in the same call
+6. **Wait**: `job_wait <id>` blocks until the job (or every task of an array) has finished. Do not poll with ssh loops
+7. **Judge**: `job_result <id>` gives the verdict: exit reason, memory used, the job's own exit record, the last log lines, and warnings for jobs that "completed" but did nothing
+8. **Bring results back**: `ssh_read_file` for small files, `sync_files` download for the rest
 
 ## SSH Tips
 
 - Use SSH ControlMaster for persistent connections (12h recommended)
 - If your cluster requires 2FA, connect manually first: `ssh your-cluster`
-- The server uses `bash --login` for remote commands to ensure PATH is set
+- Remote commands run in one long-lived shell per host (`bash --noprofile --norc`), so your conda or module setup is NOT loaded there: put it in `HPC_PREAMBLE` (it goes into every job script). Set `HPC_SHELL_LOGIN=1` only if Slurm itself is on `PATH` only in login profiles
 
 ## Command Safety
 
@@ -53,7 +55,7 @@ Partition availability varies by cluster. Common patterns:
 | short/debug | Quick tests | Often limited to 1-2 concurrent jobs |
 | gpu | GPU jobs | May require `--gres=gpu:N` |
 
-Choose the partition per job with the `partition` parameter of `slurm_submit` (default `batch`, or the `SLURM_DEFAULT_PARTITION` env var — a comma-separated list sets one default per cluster in `HPC_HOST` order), or put it in a saved template. `gpus` defaults to 1 (`SLURM_DEFAULT_GPUS`); sites without GPUs: set `SLURM_DEFAULT_GPUS=0` so no `--gres` line is written. `HPC_PREAMBLE` only injects shell lines into the job body — it cannot change the partition.
+Choose the partition per job with the `partition` parameter of `slurm_submit` (default `batch`, or the `SLURM_DEFAULT_PARTITION` env var — a comma-separated list sets one default per cluster in `HPC_HOST` order), or put it in a saved template. `gpus` defaults to 0 (no GPU is requested unless you ask: an unrequested GPU is a silent fair-share cost; `SLURM_DEFAULT_GPUS` changes it). For a GPU pass `gpus`, and `gpu_type` where the site names its GPUs (for example `h100-80`). `HPC_PREAMBLE` only injects shell lines into the job body — it cannot change the partition.
 
 **How to check per-user caps:** run `cluster_info` — its `Per-user limits` section lists `MaxTime`, `MaxJobsPU` (max running jobs per user) and `MaxTRESPU` (per-user cpu/gpu/mem cap) for every partition. `slurm_submit` also prints a ⚠️ hint when a request hits one of these caps.
 

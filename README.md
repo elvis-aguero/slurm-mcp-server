@@ -205,7 +205,7 @@ Submit existing `.slurm`/`.sh` files on the cluster without rebuilding the scrip
 ### 🖥️ Interactive SSH
 Start a tmux-based interactive SSH session for commands needing 2FA, confirmation prompts, or long-running monitoring.
 
-## Tools (30 with `HPC_TOOLS=full`; 20 listed by default; 18 in agent mode)
+## Tools (29 with `HPC_TOOLS=full`; 19 listed by default; 17 in agent mode)
 
 The default list leaves out ten tools an agent does not need: the human-driven tmux login (`terminal_*`, `ssh_interactive`), `template_save`, `template_list`, `resource_report` and `slurm_watches`. `HPC_TOOLS=full` lists them again. Every tool carries MCP hints (`readOnlyHint`, `destructiveHint`), so a client can auto-approve the read tools and still ask before `slurm_cancel`, `ssh_exec`, `ssh_write_file` or `sync_files`. The default list is about 4,200 tokens of tool definitions (`slurm_submit` alone is a quarter of it).
 
@@ -217,7 +217,7 @@ The default list leaves out ten tools an agent does not need: the human-driven t
 | | `ssh_write_file` | Write file to HPC |
 | | `ssh_interactive` | Start interactive SSH session via tmux |
 | **SLURM** | `slurm_status` | Check job status |
-| | `slurm_submit` | Submit batch job (supports arrays + templates) |
+| | `slurm_submit` | Submit batch job (arrays, dependencies, typed GPUs, accounts). `wait_s` waits for a short job in the same call |
 | | `slurm_submit_file` | Submit existing .slurm/.sh script |
 | | `slurm_cancel` | Cancel job |
 | | `slurm_logs` | Read job output log (remembers --output patterns of jobs it submitted → sacct → scontrol → workdir fallback; `path` reads a file directly) |
@@ -226,7 +226,6 @@ The default list leaves out ten tools an agent does not need: the human-driven t
 | | `resource_report` | Summarize usage over time period |
 | | `cluster_info` | Get cluster info + queue estimate |
 | | `job_result` | One-call verdict for a finished job: exit code and reason, memory peak vs request, the job's own exit record, last log lines, ⚠ flags for "completed" jobs that did nothing |
-| | `job_run` | Submit and wait in one call, then return the verdict and last log lines: for short jobs, the nearest thing to running a command on a compute node |
 | | `job_wait` | Block until a job (or every task of an array) has finished, then return that verdict; one call instead of a polling loop |
 | | `cluster_snapshot` | Your jobs, pool and per-user usage, ⚠ warnings (also appended to every submit) |
 | | `cluster_switch` | Switch active cluster |
@@ -254,7 +253,7 @@ The default list leaves out ten tools an agent does not need: the human-driven t
 | `HPC_RESOURCE_LOG` | ❌ | Path **on the cluster** to an extra resource log (e.g. TSV of past runs) that `resource_check` greps by job name |
 | `HPC_GUIDE_EXTRA` | ❌ | Local path to a site-specific guide appended to the `guide` tool output (accounts, partition policy, envs) |
 | `SLURM_DEFAULT_PARTITION` | ❌ | Default `partition` for `slurm_submit` (default `batch`). Comma-separated list = one per cluster, `HPC_HOST` order |
-| `SLURM_DEFAULT_GPUS` | ❌ | Default `gpus` for `slurm_submit` (default `1`). Sites without GPUs: set `SLURM_DEFAULT_GPUS=0` (no `--gres` line). Comma-separated list = one per cluster |
+| `SLURM_DEFAULT_GPUS` | ❌ | Default `gpus` for `slurm_submit` (default `0`: no GPU unless asked; `0` writes no `--gres` line). Comma-separated list = one per cluster |
 | `HPC_REQUIRE_MASTER` | ❌ | `1` = require a ControlMaster: a host without `ControlPath` is treated like a dead master (fail fast, no direct connection). Recommended on MFA clusters |
 | `HPC_ALLOW_UNSAFE_REUSE` | ❌ | `1` = when the master is alive but its `ControlPath` cannot be resolved safely via `ssh -G`, run calls with plain `BatchMode=yes` instead of refusing them (a new connection is opened if the master dies meanwhile). Ignored under `HPC_REQUIRE_MASTER=1` |
 
@@ -306,7 +305,7 @@ fail2ban prefer mode 1.
 - **Synchronous ssh calls block the event loop.** Tool handlers use `execFileSync`, so while one remote command runs (up to its timeout, max 10 min for `ssh_exec`), the server handles no other request and the poller waits. The heartbeat announces `busyUntil` for the duration, so other windows do not mistake the busy server for a dead one. Moving to async execution is planned.
 - **Windows clients are not supported.** Local paths (`sync_files`, state files under `~/.claude`), the tty detection and the ControlMaster checks assume a POSIX client (macOS / Linux).
 - **The Command Guard is not a security boundary.** It only catches quoting mistakes that break the `bash --login -c '...'` transport; `ssh_exec` runs arbitrary commands as your cluster user.
-- **GPU default.** `SLURM_DEFAULT_GPUS` defaults to `1` for backward compatibility, so on a CPU-only site every `slurm_submit` without `gpus` writes `--gres=gpu:1` and sbatch rejects it; the error then suggests `SLURM_DEFAULT_GPUS=0` / `gpus: 0`. Set `SLURM_DEFAULT_GPUS=0` on such sites.
+- **GPU default.** `gpus` defaults to 0 in this fork (an unrequested GPU is a silent fair-share cost). On a GPU-only site set `SLURM_DEFAULT_GPUS=1`, or pass `gpus` on each call.
 - **Job watches need `sacct` (Slurm accounting).** The watcher polls `sacct`; on a site without accounting storage (no slurmdbd) sacct fails, so `slurm_submit` registers no watch and says "sacct unavailable on this cluster — job watches cannot complete; use slurm_status". Check such jobs with `slurm_status`.
 - **`sync_files` and rsync `-s`.** `-s` (protect-args) is passed when the local rsync supports it; macOS' default openrsync does not, so remote paths are restricted to a whitelist (no whitespace or shell metacharacters) either way.
 - **Association-level QoS limits are not shown.** `cluster_info` and the submit hints read partition `MaxTime` and the partition QoS (`sacctmgr show qos`); limits set on your user/account association are not queried.

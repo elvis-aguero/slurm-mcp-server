@@ -98,6 +98,7 @@ Submit a SLURM batch job with automatic resource checking.
 | array | string | ❌ | — | Array spec: `1-10`, `1,3,5-7`, `1-10:2`, `1-100%5` (`%N` = max concurrent tasks) |
 | dependency | string | ❌ | — | e.g. `afterok:12345`, `afterany:12345_2`, `singleton` (comma-separated list allowed; `after*` types need at least one job id) |
 | template | string | ❌ | — | Saved template to use as defaults (unknown name → error) |
+| wait_s | number | ❌ | — | Wait for the job in the same call, 1 to 600 seconds, then return the `job_wait` result: the verdict and last log lines of a finished job, or `STILL NOT FINISHED` with the state (the job is unaffected: call `job_wait <id>`). Checked before anything is submitted. A repeated `request_id` waits on the existing job (`Already submitted (same request_id)`); a `request_id` that names a different request returns the refusal and does not wait |
 | preamble | boolean | ❌ | true | Inject `HPC_PREAMBLE` (primary cluster only). A template's string `preamble` is injected regardless, after `HPC_PREAMBLE` and before `cd` |
 | account | string | ❌ | `SLURM_ACCOUNT` | Account to charge for this job (`--account`). For clusters with several allocations (ACCESS). Under `HPC_LIMITS` or agent mode it must be in the `accounts` list, or equal to the `SLURM_ACCOUNT` of the active cluster |
 | qos | string | ❌ | — | `--qos`. Under `HPC_LIMITS` or agent mode it must be in the `qos` list; with no list, it is refused |
@@ -195,15 +196,10 @@ Site commands: set `HPC_SNAPSHOT_HOOKS` (separator `;;`, e.g. `myquota;;myaccoun
 
 ---
 
-### job_run
-Submit a job and wait for it in one call. Same checks as `slurm_submit` (caps, retry safety, the duplicate check). It returns `Submitted: job N.` followed by the `job_wait` result: the verdict and last log lines of a finished job, or `STILL NOT FINISHED` with the state when `timeout_s` ends first. The job is unaffected then: call `job_wait N`. A repeated `request_id` waits on the existing job (`Already submitted (same request_id)`) and never submits a second one. Everyday parameters only: `script`, `job_name`, `partition`, `gpus`, `gpu_type`, `mem`, `time`, `cpus_per_task`, `account`, `request_id`, `output_dir`, `timeout_s` (default 45, max 600). For arrays, dependencies, `qos`, `nodes` or templates use `slurm_submit`, then `job_wait`.
-
----
-
 ### job_wait
 Block until a job has finished, then return the same verdict as `job_result`. One call replaces a polling loop. For an array it waits for every task and returns the `ok / failed` tally. If the job is still running after `timeout_s` it returns the current state and the job is unaffected: call it again. Polling uses one `sacct -X` call every 3 s, slowing to 30 s (`HPC_WAIT_POLL_MS` sets the first interval). A job that accounting does not report yet is looked up in the queue (`squeue`), so the lag right after `sbatch` does not end the wait. On a site with no accounting the queue is the only source: the job ending is the job leaving the queue, and the verdict then comes from `job_result`. Six failed queries in a row end the wait with an error that says the job may still be running. A job that neither accounting nor the queue knows after 20 s (`HPC_WAIT_ABSENT_MS`) ends the wait with "neither Slurm accounting nor the queue knows job N". Every poll goes to the cluster the call started on: a `cluster_switch` during the wait ends it with a message. A finished job also removes its completion watch, so the verdict is not repeated as a notice. Read-only; ownership-gated in agent mode.
 
-**Parameters:** `job_id` (`12345`, a whole array, or one task `12345_3`), `timeout_s` (1 to 600, default 45: many clients cancel a tool call after about 60 s; call again if the answer is "STILL NOT FINISHED")
+**Parameters:** `job_id` (`12345`, a whole array, or one task `12345_3`), `timeout_s` (1 to 600, default 45; a value outside the range is refused: many clients cancel a tool call after about 60 s; call again if the answer is "STILL NOT FINISHED")
 
 ---
 

@@ -8,9 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed (fork: agent-first)
 - `nodes` defaults to 1 and `#SBATCH --nodes` is always written: `mem`, `gpus` and CPUs mean "per job" unless more nodes are asked for. `ntasks` without `nodes` is no longer counted as one node per task.
-- New `job_run`: submit and wait in one call (everyday parameters only).
-- The default tool list is lean (20): the tmux login tools, `template_*`, `resource_report` and `slurm_watches` are listed only with `HPC_TOOLS=full`.
+- `slurm_submit` takes `wait_s`: submit and wait in one call (an earlier `job_run` tool copied the submit schema and dropped parameters, `force_new` and the different-request warning; one code path has none of that).
+- The default tool list is lean (19): the tmux login tools, `template_*`, `resource_report` and `slurm_watches` are listed only with `HPC_TOOLS=full`.
 - Every tool declares MCP hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`); a test requires them for each listed tool.
+
+### Fixed (fork: review round 5, design and bugs)
+- `job_wait` on one array task removed the watch of the whole array: only a whole job or array ends its watch now.
+- `job_wait` reported "unknown job" for a job this tool had submitted when accounting lagged: a ledgered job is never declared unknown. A `timeout_s` outside 1-600 is refused (it used to be clamped without a word).
+- The array verdict lists the failed task numbers with their state. Cancel and `job_result` name the cluster when several are configured.
+- A failed `sbatch` shows what sbatch said first (the rendered script used to come before the cause).
+- Docs: `GUIDE.md` and the README said `gpus` defaults to 1 (it is 0) and pointed at hidden tools (`slurm_watches`, `template_*`); the workflow now names `cluster_snapshot`, `wait_s`, `job_wait` and `job_result`. The `template` parameter is listed only with `HPC_TOOLS=full`.
 
 ### Fixed (fork: adversarial review round 4, on a verified copy)
 - CPU caps ignored `nodes` without `ntasks` (`nodes=8` with 8 CPUs each passed a 16-CPU cap): Slurm starts one task per node, so it counts as 64. The active-usage count of GPUs now multiplies a running job's per-node gres by its node count and sums every entry of a mixed gres.

@@ -178,6 +178,7 @@ function sacctPollRows(ids) {
   const missing = (process.env.FAKE_SACCT_MISSING || '').split(',').filter(Boolean);
   for (const id of ids) {
     if (missing.includes(id)) continue;
+    if (id.includes('_')) { rows.push(`${id}|COMPLETED`, `${id}.batch|COMPLETED`); continue; } // one array task asked for by id
     if (scenario === 'array' && id === '541822') {
       let calls = 0;
       if (stateFile && existsSync(stateFile)) calls = +readFileSync(stateFile, 'utf8') || 0;
@@ -186,7 +187,7 @@ function sacctPollRows(ids) {
       const gate = process.env.FAKE_ARRAY_GATE;
       const done = gate ? existsSync(gate) : calls >= 2;
       rows.push('541822_1|COMPLETED', '541822_1.batch|COMPLETED', '541822_1.extern|COMPLETED');
-      if (done) rows.push('541822_2|COMPLETED', '541822_2.batch|COMPLETED', '541822_2.extern|COMPLETED');
+      if (done) { const st2 = process.env.FAKE_ARRAY_FAIL === '1' ? 'FAILED' : 'COMPLETED'; rows.push(`541822_2|${st2}`, `541822_2.batch|${st2}`, '541822_2.extern|COMPLETED'); }
       else rows.push('541822_2|RUNNING', '541822_2.batch|RUNNING', '541822_2.extern|RUNNING');
     } else if (scenario === 'cancelled_by' && id === '541900') {
       rows.push('541900|CANCELLED by 12345', '541900.batch|CANCELLED', '541900.extern|COMPLETED');
@@ -275,7 +276,7 @@ if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
     out('', 1, 'sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified');
   }
   out(`Submitted batch job ${JOB_IDS[scenario] || '541806'}`);
-} else if ((r = cmd.match(/^sacct -j ([\d,]+)( -X)? --format=JobID%-20,State -P -n$/))) {
+} else if ((r = cmd.match(/^sacct -j ([\d,_]+)( -X)? --format=JobID%-20,State -P -n$/))) {
   out(r[2] ? sacctPollRows(r[1].split(',')).split('\n').filter((l) => !/^[^|]*\./.test(l)).join('\n') : sacctPollRows(r[1].split(',')));
 } else if ((r = cmd.match(/^squeue -h -r -j (\d+) -o '%T'$/))) {
   // FAKE_SQUEUE_JOBS="id=STATE,id=STATE": jobs the queue still lists; any other id is "Invalid job id" like a finished job
