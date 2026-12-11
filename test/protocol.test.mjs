@@ -166,7 +166,7 @@ describe('normal scenario', async () => {
   });
   test('tools/list returns 29 tools (HPC_TOOLS=full)', async () => {
     const r = await s.rpc('tools/list', {});
-    assert.equal(r.result.tools.length, 30);
+    assert.equal(r.result.tools.length, 34);
     for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'job_result', 'job_wait', 'guide']) {
       assert.ok(r.result.tools.some(t => t.name === n), n);
     }
@@ -1968,6 +1968,79 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     } finally { await s.stop(); }
   });
 
+  test('sessions: start, exec on the allocated node with env and cwd, location check, stop; limits and misuse refused', async () => {
+    const s = await startServer({ env: mkEnv({ FAKE_DYNAMIC_JOBS: '1', HPC_SESSIONS: join(tmpdir(), `sess-${Date.now()}.json`) }) });
+    try {
+      const st = await s.call('session_start', { name: 'dev', time: '00:20:00', modules: ['miniforge3'], conda_env: 'ml', request_id: 'x' });
+      assert.equal(st.isError, true); // unknown argument
+      const a = await s.call('session_start', { name: 'dev', time: '00:20:00', modules: ['miniforge3'], conda_env: 'ml' });
+      assert.equal(a.isError, false, a.text);
+      assert.match(a.text, /RUNNING on n1/);
+      const sub = execs(s).map((e) => e.cmd).find((c) => /sbatch/.test(c));
+      assert.match(sub, /--job-name=sess-dev/); assert.match(sub, /--time=00:20:00/); assert.match(sub, /sleep 1200/);
+      assert.doesNotMatch(sub, /module load x/); // no site preamble in the holder
+      assert.match((await s.call('session_list')).text, /dev\s+job \d+\s+RUNNING on n1/);
+      const r = await s.call('session_exec', { session: 'dev', command: 'echo hi && pwd' });
+      assert.equal(r.isError, false, r.text);
+      assert.match(r.text, /^exit 0 on n1/); assert.match(r.text, /FAKE-NODE-RAN: echo hi && pwd/); assert.match(r.text, /cwd \/w\/proj/);
+      const stepCmd = execs(s).map((e) => e.cmd).filter((c) => /^srun --jobid=/.test(c)).pop();
+      assert.match(stepCmd, /--overlap/); assert.match(stepCmd, /timeout -k 5 120 /);
+      const script = Buffer.from(/printf %s '([^']+)'/.exec(stepCmd)[1], 'base64').toString();
+      assert.match(script, /module load miniforge3/); assert.match(script, /conda activate 'ml'/);
+      assert.ok(script.indexOf('hostname -s') < script.indexOf('module load'), 'the location check comes first');
+      // the second command starts where the first ended
+      await s.call('session_exec', { session: 'dev', command: 'ls' });
+      const second = Buffer.from(/printf %s '([^']+)'/.exec(execs(s).map((e) => e.cmd).filter((c) => /^srun --jobid=/.test(c)).pop())[1], 'base64').toString();
+      assert.match(second, /cd -- '\/w\/proj'/);
+      // same name again returns the open session; a second one fits; a third is refused at the limit
+      assert.match((await s.call('session_start', { name: 'dev' })).text, /already open/);
+      assert.equal((await s.call('session_start', { name: 'two' })).isError, false);
+      const third = await s.call('session_start', { name: 'three' });
+      assert.equal(third.isError, true); assert.match(third.text, /limit 2/);
+      // misuse
+      assert.equal((await s.call('session_exec', { session: 'nope', command: 'ls' })).isError, true);
+      assert.match((await s.call('session_exec', { session: 'nope', command: 'ls' })).text, /NOT run/);
+      assert.equal((await s.call('session_exec', { session: 'dev', command: 'ls', timeout_s: 9999 })).isError, true);
+      assert.equal((await s.call('session_exec', { session: 'dev', command: '   ' })).isError, true);
+      assert.equal((await s.call('session_start', { name: 'bad name' })).isError, true);
+      assert.equal((await s.call('session_stop', { session: 'ghost' })).isError, true);
+      const stop = await s.call('session_stop', { session: 'dev' });
+      assert.match(stop.text, /cancelled/);
+      assert.match((await s.call('session_list')).text, /two/); assert.doesNotMatch((await s.call('session_list')).text, /dev\s+job/);
+    } finally { await s.stop(); }
+  });
+
+  test('session_exec: non-zero exit is an error with the code; a step on the wrong node is refused; a pending session runs nothing', async () => {
+    let s = await startServer({ env: mkEnv({ FAKE_DYNAMIC_JOBS: '1', FAKE_SRUN_RC: '3' }) });
+    try {
+      await s.call('session_start', { name: 'a' });
+      const r = await s.call('session_exec', { session: 'a', command: 'false' });
+      assert.equal(r.isError, true); assert.match(r.text, /^exit 3 on n1/);
+    } finally { await s.stop(); }
+    s = await startServer({ env: mkEnv({ FAKE_DYNAMIC_JOBS: '1', FAKE_SRUN_HOST: 'login009' }) });
+    try {
+      await s.call('session_start', { name: 'a' });
+      const r = await s.call('session_exec', { session: 'a', command: 'ls' });
+      assert.equal(r.isError, true); assert.match(r.text, /REFUSED[\s\S]*login009[\s\S]*not on the allocated node n1/);
+    } finally { await s.stop(); }
+    s = await startServer({ env: mkEnv({ FAKE_DYNAMIC_JOBS: '1', FAKE_SESSION_STATE: 'PENDING' }) });
+    try {
+      const a = await s.call('session_start', { name: 'a', wait_s: 1 });
+      assert.match(a.text, /Still PENDING/);
+      const r = await s.call('session_exec', { session: 'a', command: 'ls' });
+      assert.equal(r.isError, true); assert.match(r.text, /PENDING, not RUNNING[\s\S]*NOT run/);
+      assert.equal(execs(s).filter((e) => /^srun /.test(e.cmd)).length, 0, 'nothing was run on the cluster');
+    } finally { await s.stop(); }
+  });
+
+  test('session tools are not registered in agent mode (arbitrary commands)', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_AGENT_MODE: '1', HPC_AGENT_ROOT: '/w', HPC_AGENT_LOCAL_ROOT: tmpdir() }) });
+    try {
+      const names = (await s.rpc('tools/list', {})).result.tools.map((t) => t.name);
+      for (const n of ['session_start', 'session_exec', 'session_list', 'session_stop']) assert.ok(!names.includes(n), n);
+    } finally { await s.stop(); }
+  });
+
   test('an unknown argument is an error and submits nothing (a mistyped name must not run with defaults)', async () => {
     const s = await startServer({ env: mkEnv({}) });
     try {
@@ -2109,7 +2182,7 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       const names = r.result.tools.map(t => t.name);
       for (const hidden of ['terminal_start', 'terminal_exec', 'ssh_interactive', 'template_save', 'template_list', 'resource_report', 'slurm_watches']) assert.ok(!names.includes(hidden), `${hidden} should be hidden`);
       for (const kept of ['slurm_submit', 'job_wait', 'job_result', 'slurm_cancel', 'cluster_snapshot', 'sync_files', 'guide']) assert.ok(names.includes(kept), `${kept} should be listed`);
-      assert.equal(names.length, 20);
+      assert.equal(names.length, 24);
       for (const t of r.result.tools) assert.equal(typeof t.annotations?.readOnlyHint, 'boolean', `${t.name} has no readOnlyHint`);
       const hint = (n) => r.result.tools.find(t => t.name === n).annotations;
       assert.equal(hint('job_result').readOnlyHint, true); assert.equal(hint('job_wait').readOnlyHint, true);

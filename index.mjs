@@ -1488,7 +1488,7 @@ const server = new McpServer({
   version: '2.2.0',
 }, {
   capabilities: { logging: {} },
-  instructions: 'SLURM HPC tools via SSH. 30 tools for job management, file sync, monitoring, and interactive sessions. Supports multi-cluster setups.',
+  instructions: 'SLURM HPC tools via SSH. 34 tools for job management, file sync, monitoring, and interactive sessions. Supports multi-cluster setups.',
 });
 
 // ---- Guards: tag + ledger, hard caps, agent mode (lib/wrapper.mjs, lib/ledger.mjs, lib/policy.mjs) -------------------------
@@ -2879,6 +2879,160 @@ server.tool('cluster_probe', 'Look something up on the cluster without a shell. 
   } catch (e) {
     return refuseText(`cluster_probe ${what} failed: ${sbatchCause(e)}`);
   }
+});
+
+// ---- sessions: a held allocation that commands run in, so a compute node feels like a shell you are logged into ----
+// A session is an ordinary batch job (a "holder") that sleeps until its time limit. session_exec runs one command in it with
+// `srun --jobid=<holder> --overlap`, so the command runs ON the allocated node, never on the login node. State is kept in one place:
+// the cluster (the holder's --comment names the tag and session). The local file only remembers the environment lines and the cwd.
+const RE_SESSION_NAME = /^[A-Za-z0-9_-]{1,32}$/;
+const SESSION_MAX = Number(process.env.HPC_MAX_SESSIONS) >= 1 ? Number(process.env.HPC_MAX_SESSIONS) : 2;
+const SESSION_EXEC_MAX_S = 600;
+const SESSION_OUT_MAX = 20000; // characters returned from one command
+const sessionsFile = process.env.HPC_SESSIONS || join(homedir(), '.claude', 'slurm-mcp-sessions.json');
+const loadSessions = () => readJsonOrQuarantine(sessionsFile, {}, (d) => d && typeof d === 'object' && !Array.isArray(d));
+const saveSessions = (d) => atomicWriteJson(sessionsFile, d);
+const sessKey = (id, host = SSH_HOST) => `${host}|${id}`;
+
+/** Your session holders on the cluster now: [{ id, state, node, left, name }]. Throws when the queue cannot be read. */
+async function sessionRows() {
+  const out = await sshExec(`squeue -u ${shq(SSH_USER)} -h -o '%i|%T|%N|%L|%k'`, 15000);
+  const rows = [];
+  for (const l of out.split('\n')) {
+    const f = l.split('|');
+    if (f.length < 5 || !/^\d+$/.test(f[0].trim())) continue;
+    const c = parseComment(f.slice(4).join('|').trim());
+    if (c?.tag !== TAG || !String(c.requestId).startsWith('sess-')) continue;
+    rows.push({ id: f[0].trim(), state: f[1].trim(), node: f[2].trim(), left: f[3].trim(), name: String(c.requestId).slice(5) });
+  }
+  return rows;
+}
+const sessionLine = (r) => `${r.name}  job ${r.id}  ${r.state}${r.node && r.state === 'RUNNING' ? ` on ${r.node}` : ''}${r.state === 'RUNNING' ? `, ${r.left} left` : ''}`;
+const findSession = (rows, ref) => rows.find((r) => r.name === ref || r.id === ref) || null;
+
+server.tool('session_start', 'Open a shell-like session: hold ONE compute node so you can run many commands on it with session_exec, as if logged in there (no script and no queue wait per command). It is a batch job that sleeps until its time limit, so it ends by itself; call session_stop when done. The environment (modules, conda_env) is applied to every command. At most ' + SESSION_MAX + ' sessions at once.', {
+  name: z.string().optional().describe('Session name, [A-Za-z0-9_-]{1,32} (default: generated). Starting again with the same name returns the open session.'),
+  time: z.string().optional().describe('How long the node is held: M, M:S, H:M:S, D-H, ... (default 00:30:00). Short is polite: the allocation sits idle between your commands.'),
+  partition: z.string().optional().describe('Partition (default as for slurm_submit)'),
+  gpus: z.number().optional().describe('Number of GPUs (default as for slurm_submit; 0 = none)'),
+  gpu_type: z.string().optional().describe('GPU model, see cluster_probe what=gpu_types'),
+  mem: z.string().optional().describe('Memory, e.g. 8G (default 4G)'),
+  cpus_per_task: z.number().optional().describe('CPUs (default 1)'),
+  account: z.string().optional().describe('Slurm account (default: SLURM_ACCOUNT)'),
+  qos: z.string().optional().describe('Slurm QOS'),
+  modules: z.array(z.string()).optional().describe('Modules loaded before every command, e.g. ["miniforge3"]'),
+  conda_env: z.string().optional().describe('Conda env activated before every command'),
+  wait_s: z.number().optional().describe('How long to wait for the node to start (1-300, default 60). If the queue is slower, the session stays pending: call session_list, then session_exec.'),
+}, async (args) => {
+  const { name: nameIn, wait_s, modules, conda_env, ...res } = args;
+  const name = nameIn ?? `s${randomBytes(2).toString('hex')}`;
+  if (!RE_SESSION_NAME.test(name)) return refuseText(`session_start rejected: name must match ${RE_SESSION_NAME}`);
+  if (modules?.length > 12 || modules?.some((m) => !RE_MODULE.test(m))) return refuseText('session_start rejected: modules must be up to 12 names of letters, digits and _ . + / -');
+  if (conda_env != null && !RE_CONDA_ENV.test(conda_env)) return refuseText('session_start rejected: conda_env has characters that are not allowed');
+  const wait = wait_s ?? 60;
+  if (!(Number.isFinite(wait) && wait >= 1 && wait <= 300)) return refuseText('session_start rejected: wait_s must be 1 to 300');
+  let rows;
+  try { rows = await sessionRows(); } catch (e) { return refuseText(`session_start refused: could not read the queue (${briefSshError(e)}). Nothing was started.`); }
+  const have = findSession(rows, name);
+  if (!have && rows.length >= SESSION_MAX) return refuseText(`session_start refused: ${rows.length} session(s) already open (limit ${SESSION_MAX}):\n${rows.map(sessionLine).join('\n')}\nUse one of them, or session_stop one first. Nothing was started.`);
+  let id = have?.id ?? null; let note = have ? `Session ${name} is already open: job ${have.id}.` : '';
+  if (!have) {
+    const time = (res.time ?? '00:30:00').trim();
+    const secs = parseSlurmTime(time);
+    if (!(secs > 0)) return refuseText('session_start rejected: time must be greater than zero');
+    const sub = await submitCore({ ...res, time, script: `echo "slurm-mcp session ${name} holding $(hostname -s)"; sleep ${secs}`, job_name: `sess-${name}`, request_id: `sess-${name}`, preamble: false });
+    const text = sub?.content?.[0]?.text ?? '';
+    const m = /Submitted batch job (\d+)/.exec(text) || /request \S+ is already job (\d+)/.exec(text);
+    if (sub?.isError || !m) return sub;
+    id = m[1]; note = `Session ${name} requested: job ${id}.`;
+  }
+  const sessions = loadSessions();
+  const startedAt = Date.now();
+  sessions[sessKey(id)] = { name, modules: modules ?? [], conda_env: conda_env ?? null, cwd: null, at: new Date().toISOString() };
+  try { saveSessions(sessions); } catch (e) { logDebug(`sessions write failed: ${e.message}`); }
+  // Wait for the node: the holder is RUNNING when the allocation exists.
+  const deadline = startedAt + wait * 1000; let cur = findSession(rows, id);
+  for (;;) {
+    try { cur = findSession(await sessionRows(), id); } catch { /* retried until the deadline */ }
+    if (cur?.state === 'RUNNING' || (!cur && Date.now() - startedAt > 15000) || Date.now() >= deadline) break;
+    await sleepMs(Math.min(3000, Math.max(250, deadline - Date.now())));
+  }
+  if (cur?.state === 'RUNNING') return { content: [{ type: 'text', text: `${note}\nRUNNING on ${cur.node}, ${cur.left} left. Run commands with session_exec session:"${name}". End it with session_stop when finished (it ends by itself at the time limit).` }] };
+  if (!cur) return refuseText(`${note}\nThe holder job is not in the queue any more: it may have failed to start. Check job_result ${id}.`);
+  return { content: [{ type: 'text', text: `${note}\nStill ${cur.state} after ${wait} s (the queue is busy). The session keeps waiting: call session_list, then session_exec once it is RUNNING. session_stop cancels it.` }] };
+});
+
+server.tool('session_exec', 'Run ONE command in an open session, on its compute node, and return its output and exit code. Each call is a fresh bash (login shell with the session\'s modules / conda env applied): variables and background jobs do not carry over, but the working directory does. Put several steps in one command with && or ;. A command that exceeds timeout_s is killed (exit 124).', {
+  session: z.string().describe('Session name or job id (see session_list)'),
+  command: z.string().describe('Shell command(s) to run on the node'),
+  timeout_s: z.number().optional().describe(`Kill the command after this many seconds (1-${SESSION_EXEC_MAX_S}, default 120)`),
+  cwd: z.string().optional().describe('Directory to run in (absolute). Default: where the last command in this session ended, else the workdir, else your home.'),
+}, async (args) => {
+  const t = args.timeout_s ?? 120;
+  if (!(Number.isFinite(t) && t >= 1 && t <= SESSION_EXEC_MAX_S)) return refuseText(`session_exec rejected: timeout_s must be 1 to ${SESSION_EXEC_MAX_S}`);
+  if (!args.command.trim()) return refuseText('session_exec rejected: command is empty');
+  if (args.command.length > 20000) return refuseText('session_exec rejected: command is longer than 20000 characters; put the long part in a file and run that');
+  if (args.cwd != null && (!args.cwd.startsWith('/') || /[\u0000-\u001f\u007f']/.test(args.cwd))) return refuseText('session_exec rejected: cwd must be an absolute path without quotes');
+  let rows;
+  try { rows = await sessionRows(); } catch (e) { return refuseText(`session_exec refused: could not read the queue (${briefSshError(e)}). The command was NOT run.`); }
+  const s = findSession(rows, args.session);
+  if (!s) return refuseText(`session_exec: no open session "${args.session}" (it may have reached its time limit). ${rows.length ? `Open: ${rows.map((r) => r.name).join(', ')}.` : 'None open.'} Start one with session_start. The command was NOT run.`);
+  if (s.state !== 'RUNNING') return refuseText(`session_exec: session ${s.name} is ${s.state}, not RUNNING yet. The command was NOT run. Wait, then call again.`);
+  const sessions = loadSessions(); const rec = sessions[sessKey(s.id)] ?? { modules: [], conda_env: null, cwd: null };
+  const node = s.node.replace(/\..*$/, '');
+  if (!/^[\w.-]{1,64}$/.test(node)) return refuseText(`session_exec refused: the node name "${s.node}" is not usable for the location check. The command was NOT run.`);
+  const startDir = args.cwd ?? rec.cwd ?? effectiveWorkdir() ?? null;
+  const pre = [];
+  if (rec.modules?.length) pre.push(`module load ${rec.modules.join(' ')} || { echo "slurm-mcp: module load failed: ${rec.modules.join(' ')}" >&2; exit 97; }`);
+  if (rec.conda_env) pre.push(`eval "$(conda shell.bash hook)" && conda activate '${rec.conda_env}' || { echo "slurm-mcp: conda env not found: ${rec.conda_env}" >&2; exit 98; }`);
+  // The location check runs first: the command must be on the allocated node, never the login node.
+  const inner = [
+    `[ "$(hostname -s)" = '${node}' ] || { echo "__SM_WRONGHOST__=$(hostname -s)"; exit 99; }`,
+    ...pre,
+    startDir ? `cd -- '${startDir.replace(/'/g, "'\\''")}' 2>/dev/null || echo "slurm-mcp: cannot cd to the saved directory; staying in $PWD" >&2` : ':',
+    `( ${args.command}\n)`,
+    '__sm_rc=$?',
+    'echo "__SM_CWD__=$PWD"',
+    'exit $__sm_rc',
+  ].join('\n');
+  const b64 = Buffer.from(inner).toString('base64');
+  const remote = `srun --jobid=${s.id} --overlap --nodes=1 --ntasks=1 timeout -k 5 ${t} bash -l -c "$(printf %s '${b64}' | base64 -d)" 2>&1; echo "__SM_RC__=$?"`;
+  const t0 = Date.now();
+  let raw;
+  try { raw = await sshExec(remote, (t + 30) * 1000, { maxBuffer: 8 * 1024 * 1024 }); } catch (e) {
+    return refuseText(`session_exec: the connection failed (${briefSshError(e)}). The command may or may not have run: check the session with session_list before repeating anything that is not safe to repeat.`);
+  }
+  raw = raw.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
+  const rcM = /__SM_RC__=(\d+)\s*$/.exec(raw); const rc = rcM ? Number(rcM[1]) : null;
+  const wrong = /__SM_WRONGHOST__=(\S+)/.exec(raw);
+  if (wrong) return refuseText(`session_exec REFUSED: the step ran on ${wrong[1]}, not on the allocated node ${node}. The command was NOT run.`);
+  const cwdM = /__SM_CWD__=(.*)$/m.exec(raw);
+  if (cwdM) { sessions[sessKey(s.id)] = { ...rec, cwd: cwdM[1].trim() }; try { saveSessions(sessions); } catch { /* the cwd is a convenience */ } }
+  let body = raw.replace(/^__SM_CWD__=.*\n?/m, '').replace(/__SM_RC__=\d+\s*$/, '').replace(/\n+$/, '');
+  if (body.length > SESSION_OUT_MAX) body = `${body.slice(0, SESSION_OUT_MAX / 2)}\n... [${body.length - SESSION_OUT_MAX} characters cut] ...\n${body.slice(-SESSION_OUT_MAX / 2)}`;
+  const secs = ((Date.now() - t0) / 1000).toFixed(1);
+  const head = rc === 0 ? `exit 0 on ${node} (${secs} s)` : rc === 124 ? `TIMED OUT after ${t} s on ${node}: the command was killed (exit 124)` : rc === null ? `exit status unknown on ${node} (${secs} s): the output may be cut` : `exit ${rc} on ${node} (${secs} s)`;
+  return { content: [{ type: 'text', text: `${head}${cwdM ? `\ncwd ${cwdM[1].trim()}` : ''}\n${body}` }], ...(rc === 0 ? {} : { isError: true }) };
+});
+
+server.tool('session_list', 'List your open sessions: name, job id, state, node, time left. Read-only.', {}, async () => {
+  try {
+    const rows = await sessionRows();
+    return { content: [{ type: 'text', text: rows.length ? rows.map(sessionLine).join('\n') : 'No open sessions. Start one with session_start.' }] };
+  } catch (e) { return refuseText(`session_list failed: ${briefSshError(e)}`); }
+});
+
+server.tool('session_stop', 'End a session: cancels its holder job and frees the node. Only sessions this tool started can be stopped.', {
+  session: z.string().describe('Session name or job id (see session_list)'),
+}, async ({ session }) => {
+  let rows;
+  try { rows = await sessionRows(); } catch (e) { return refuseText(`session_stop failed: could not read the queue (${briefSshError(e)}). Nothing was cancelled.`); }
+  const s = findSession(rows, session);
+  if (!s) return refuseText(`session_stop: no open session "${session}". ${rows.length ? `Open: ${rows.map((r) => r.name).join(', ')}.` : 'None open.'} Nothing was cancelled.`);
+  try { await sshExec(`scancel '${s.id}'`, 20000); } catch (e) { return refuseText(`session_stop failed: ${briefSshError(e)}`); }
+  try { const d = loadSessions(); delete d[sessKey(s.id)]; saveSessions(d); } catch { /* the record is only a cache */ }
+  try { removeWatch(s.id, SSH_HOST); } catch { /* no watch is fine */ }
+  return { content: [{ type: 'text', text: `Session ${s.name} (job ${s.id}) cancelled; the node is free.` }] };
 });
 
 server.tool('cluster_snapshot', 'One-call state of your work on the cluster: running and pending jobs (time left, CPUs, memory, QoS, node or pending reason), usage against the QoS pool and your per-user cap, and ⚠ warnings (pool nearly full, job that will never start, failed query). Read-only. Call it before submitting a batch.', {}, async () => {

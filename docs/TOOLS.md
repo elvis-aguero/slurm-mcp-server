@@ -191,6 +191,15 @@ Summarize your usage over a period: job counts, compute hours, GPU jobs, peak me
 
 Read-only lookups that an agent would do first on a login node, with no free-form command. `what` is one of `modules` (optional `name` filter), `conda_envs`, `gpu_types` (partition, GPU type names, node counts: use the name as `gpu_type`), `disk_quota` (`checkquota` or `myquota` where one exists, plus `df` of home) or `which` (`name` required). `name` is limited to `[\w.+/-]{1,64}`. It uses a login shell, so `module` and `conda` work. An unknown parameter name on any tool is refused with the valid names and a "did you mean".
 
+### session_start, session_exec, session_list, session_stop
+A session gives you a compute node to work on interactively: start it once, run many commands, stop it. `session_start` submits a holder job (it only sleeps until its time limit, default 30 minutes, so a forgotten session ends by itself) and waits up to `wait_s` seconds (default 60) for the node. It takes the resource parameters of `slurm_submit` (`time`, `partition`, `gpus`, `gpu_type`, `mem`, `cpus_per_task`, `account`, `qos`) plus `modules` and `conda_env`, which are applied before every command. At most `HPC_MAX_SESSIONS` (default 2) sessions are open at once; starting an open name returns that session.
+
+`session_exec` runs one command with `srun --jobid=<holder> --overlap`, so it runs on the allocated node and never on the login node. The first statement of every step compares `hostname` with the node the queue reports and stops with "REFUSED" on a mismatch, before your command runs. Each call is a fresh login `bash`: variables and background processes do not carry over, the working directory does (or pass `cwd`). `timeout_s` (1 to 600, default 120) kills a command that runs too long (exit 124). The reply starts with the exit code, the node and the time; a non-zero exit is an error. Output is cut to 20000 characters (start and end kept). `session_list` shows your open sessions; `session_stop` cancels the holder, and only holders this tool started (by `--comment`) are touched. The session tools run arbitrary commands, so agent mode does not register them. Sessions are not a replacement for `slurm_submit`: use a batch job for anything long or that must survive a disconnect.
+
+**Parameters:** `session_exec`: `session` (name or job id), `command`, `timeout_s`, `cwd`. `session_stop`: `session`.
+
+---
+
 ### cluster_snapshot
 One-call state of your work: your running and pending jobs (time left, CPUs, memory, QoS, node or pending reason), your usage against the QoS pool and your per-user cap, and `⚠` warnings. Read-only; one remote command. `slurm_submit` appends the same snapshot, plus the new job's state and Slurm's pending reason in plain words with the estimated start.
 
