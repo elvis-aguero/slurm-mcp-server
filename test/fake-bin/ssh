@@ -341,6 +341,17 @@ if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
   out(process.env.FAKE_SQUEUE_COUNT || '0');
 } else if (/^squeue\b/.test(cmd)) {
   out('             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)');
+} else if (/^module -t avail/.test(cmd)) {
+  const f = cmd.match(/grep -iF -e '([^']+)'/);
+  out(['gcc/12.2', 'cuda/12.1', 'python/3.11'].filter(x => !f || x.toLowerCase().includes(f[1].toLowerCase())).join('\n'));
+} else if (/^conda env list/.test(cmd)) {
+  out('base   /opt/conda\nml     /opt/conda/envs/ml');
+} else if (/^sinfo -h -o '%P\|%G\|%D'/.test(cmd)) {
+  out('gpu|gpu:a100:4|8\ngpu-debug|gpu:t4:1|2');
+} else if (/^\(command -v myquota/.test(cmd)) {
+  out('Quota: 80G of 100G used');
+} else if ((r = cmd.match(/^command -v '([^']+)' \|\| echo/))) {
+  if (r[1] === 'nonesuch') out('not found on PATH: nonesuch'); else out('/usr/bin/' + r[1]);
 } else if (/^sinfo -s$/.test(cmd)) {
   out(['PARTITION AVAIL  TIMELIMIT   NODES(A/I/O/T) NODELIST',
     'batch*       up 2-00:00:00        15/0/3/18 bcm-dgxa100-[0002-0003,0005-0020]',

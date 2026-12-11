@@ -166,7 +166,7 @@ describe('normal scenario', async () => {
   });
   test('tools/list returns 29 tools (HPC_TOOLS=full)', async () => {
     const r = await s.rpc('tools/list', {});
-    assert.equal(r.result.tools.length, 29);
+    assert.equal(r.result.tools.length, 30);
     for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'job_result', 'job_wait', 'guide']) {
       assert.ok(r.result.tools.some(t => t.name === n), n);
     }
@@ -1921,6 +1921,37 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     } finally { await s.stop(); }
   });
 
+  test('unknown argument: the reply names the valid parameters and the likely match', async () => {
+    const s = await startServer({ env: mkEnv({}) });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', time_limit: '10:00:00', gpu: 2, frobnicate: 1 });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /time_limit: did you mean "time"\?/);
+      assert.match(r.text, /gpu: did you mean "gpus"\?/);
+      assert.match(r.text, /frobnicate: no such parameter/);
+      assert.match(r.text, /Valid parameters: script, job_name,/);
+      assert.match(r.text, /Nothing was done/);
+    } finally { await s.stop(); }
+  });
+
+  test('cluster_probe: modules (with filter), conda_envs, gpu_types, disk_quota, which; bad names refused', async () => {
+    const s = await startServer({ env: mkEnv({}) });
+    try {
+      assert.match((await s.call('cluster_probe', { what: 'modules' })).text, /gcc\/12\.2[\s\S]*cuda\/12\.1/);
+      const f = (await s.call('cluster_probe', { what: 'modules', name: 'CUDA' })).text;
+      assert.match(f, /cuda\/12\.1/); assert.doesNotMatch(f, /gcc/);
+      assert.match((await s.call('cluster_probe', { what: 'conda_envs' })).text, /ml\s+\/opt\/conda\/envs\/ml/);
+      assert.match((await s.call('cluster_probe', { what: 'gpu_types' })).text, /gpu\|gpu:a100:4\|8[\s\S]*gpu_type/);
+      assert.match((await s.call('cluster_probe', { what: 'disk_quota' })).text, /80G of 100G/);
+      assert.match((await s.call('cluster_probe', { what: 'which', name: 'python3' })).text, /\/usr\/bin\/python3/);
+      assert.match((await s.call('cluster_probe', { what: 'which', name: 'nonesuch' })).text, /not found on PATH: nonesuch/);
+      const bad = await s.call('cluster_probe', { what: 'which', name: "x'; rm -rf ~" });
+      assert.equal(bad.isError, true);
+      assert.equal((await s.call('cluster_probe', { what: 'which' })).isError, true);
+      assert.equal((await s.call('cluster_probe', { what: 'shell' })).isError, true);
+    } finally { await s.stop(); }
+  });
+
   test('an unknown argument is an error and submits nothing (a mistyped name must not run with defaults)', async () => {
     const s = await startServer({ env: mkEnv({}) });
     try {
@@ -2062,7 +2093,7 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       const names = r.result.tools.map(t => t.name);
       for (const hidden of ['terminal_start', 'terminal_exec', 'ssh_interactive', 'template_save', 'template_list', 'resource_report', 'slurm_watches']) assert.ok(!names.includes(hidden), `${hidden} should be hidden`);
       for (const kept of ['slurm_submit', 'job_wait', 'job_result', 'slurm_cancel', 'cluster_snapshot', 'sync_files', 'guide']) assert.ok(names.includes(kept), `${kept} should be listed`);
-      assert.equal(names.length, 19);
+      assert.equal(names.length, 20);
       for (const t of r.result.tools) assert.equal(typeof t.annotations?.readOnlyHint, 'boolean', `${t.name} has no readOnlyHint`);
       const hint = (n) => r.result.tools.find(t => t.name === n).annotations;
       assert.equal(hint('job_result').readOnlyHint, true); assert.equal(hint('job_wait').readOnlyHint, true);

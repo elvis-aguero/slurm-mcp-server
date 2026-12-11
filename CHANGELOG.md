@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+- `cluster_probe`: read-only lookups with no shell (`modules`, `conda_envs`, `gpu_types`, `disk_quota`, `which`), so an agent can check the setup a job needs before it spends a job on it.
+
+### Changed
+- An unknown argument gets a short reply: the bad names, a "did you mean" (`time_limit` to `time`, `gpu` to `gpus`), and the list of valid parameters. Nothing runs.
+
 ### Fixed (beta-tester report)
 - An unknown argument is now an error. Before, the SDK dropped it and the job ran with the defaults (`time_limit`, `memory`, `gpu` were ignored; `template` in the lean list was ignored).
 - Reusing a `request_id` for a different request returns `isError: true`.

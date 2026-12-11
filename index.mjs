@@ -1488,7 +1488,7 @@ const server = new McpServer({
   version: '2.2.0',
 }, {
   capabilities: { logging: {} },
-  instructions: 'SLURM HPC tools via SSH. 29 tools for job management, file sync, monitoring, and interactive sessions. Supports multi-cluster setups.',
+  instructions: 'SLURM HPC tools via SSH. 30 tools for job management, file sync, monitoring, and interactive sessions. Supports multi-cluster setups.',
 });
 
 // ---- Guards: tag + ledger, hard caps, agent mode (lib/wrapper.mjs, lib/ledger.mjs, lib/policy.mjs) -------------------------
@@ -1524,6 +1524,19 @@ if (AGENT_MODE && !LIMITS && process.env.SLURM_MCP_NO_START !== '1') process.std
 // In agent mode the work area is HPC_AGENT_ROOT unless the agent narrows it with workdir_set.
 const effectiveWorkdir = () => loadWorkdir() ?? (AGENT_MODE ? AGENT_ROOT : null);
 const refuseText = (text) => ({ content: [{ type: 'text', text }], isError: true });
+// Likely wrong names agents use, mapped to the real parameter. Only offered when the real parameter exists on that tool.
+const ARG_ALIASES = { time_limit: 'time', walltime: 'time', timelimit: 'time', memory: 'mem', gpu: 'gpus', num_gpus: 'gpus', n_gpus: 'gpus', cpus: 'cpus_per_task', cores: 'cpus_per_task',
+  name: 'job_name', jobname: 'job_name', command: 'script', cmd: 'script', queue: 'partition', workdir: 'output_dir', gres: 'gpu_type', cluster_name: 'cluster' };
+function unknownArgsText(tool, bad, valid) {
+  const near = (k) => {
+    const a = ARG_ALIASES[k.toLowerCase()];
+    if (a && valid.includes(a)) return a;
+    return valid.find(v => v.startsWith(k.toLowerCase()) || k.toLowerCase().startsWith(v)) || null;
+  };
+  const lines = bad.map(k => { const n = near(k); return n ? `  ${k}: did you mean "${n}"?` : `  ${k}: no such parameter`; });
+  return `NOT RUN: ${tool} does not take: ${bad.join(', ')}. Nothing was done.\n${lines.join('\n')}\nValid parameters: ${valid.join(', ')}.`;
+}
+
 const agentRemoteErr = (p) => (AGENT_MODE ? (confinedPath(AGENT_ROOT, p).reason ?? null) : null);
 const agentLocalErr = (p) => (AGENT_MODE ? (confinedLocal(AGENT_LOCAL_ROOT, p).reason ?? null) : null);
 
@@ -1611,6 +1624,15 @@ server.tool = function(...toolArgs) {
   if (handlerIdx >= 0) {
     if (TOOL_ANNOTATIONS[toolName]) toolArgs.splice(handlerIdx, 0, { ...TOOL_ANNOTATIONS[toolName] });
   }
+  if (strictShape) {
+    const validKeys = Object.keys(strictShape);
+    const inner = toolArgs[toolArgs.findIndex(a => typeof a === 'function')];
+    if (inner) toolArgs[toolArgs.findIndex(a => typeof a === 'function')] = async function(args, ...rest) {
+      const bad = args && typeof args === 'object' ? Object.keys(args).filter(k => !validKeys.includes(k)) : [];
+      if (bad.length) return refuseText(unknownArgsText(toolName, bad, validKeys));
+      return inner.call(this, args, ...rest);
+    };
+  }
   const handlerIdx2 = toolArgs.findIndex(a => typeof a === 'function');
   if (handlerIdx2 >= 0 && !SKIP_DRAIN_TOOLS.has(toolName)) {
     const origHandler = toolArgs[handlerIdx2];
@@ -1633,7 +1655,7 @@ server.tool = function(...toolArgs) {
     };
   }
   const registered = _origTool(...toolArgs);
-  if (strictShape && registered && registered.inputSchema) registered.inputSchema = z.object(strictShape).strict();
+  if (strictShape && registered && registered.inputSchema) registered.inputSchema = z.object(strictShape).passthrough(); // unknown keys reach the check below, which names the valid ones
   return registered;
 };
 
@@ -2807,6 +2829,32 @@ server.tool('slurm_submit_file', 'Submit an existing .slurm/.sh script file on H
 // Only the partition QoS is queried; association limits and the job's own
 // QoS can be stricter, so the section says what it covers.
 const LIMITS_TITLE = 'Per-user limits (partition QoS only; association/job QoS not queried)';
+
+// ---- cluster_probe: read-only questions an agent asks first on a login node ("is the module there?", "what is the GPU type called?") ----
+const RE_PROBE_NAME = /^[\w.+\/-]{1,64}$/;
+server.tool('cluster_probe', 'Look something up on the cluster without a shell. what = modules (list or filter module names; name optional), conda_envs, gpu_types (partition, GPU type names, node counts: use the type name in gpu_type), disk_quota (your quota and free space), which (is this program on the PATH; name required). Read-only; nothing runs as a job.', {
+  what: z.enum(['modules', 'conda_envs', 'gpu_types', 'disk_quota', 'which']).describe('What to look up'),
+  name: z.string().optional().describe('modules: substring filter (case-insensitive); which: the program name'),
+}, async ({ what, name }) => {
+  if (name != null && !RE_PROBE_NAME.test(name)) return refuseText(`name "${name}" must match ${RE_PROBE_NAME}`);
+  if (what === 'which' && !name) return refuseText('which needs a name, e.g. name: "python3"');
+  const cmds = {
+    modules: name ? `module -t avail 2>&1 | grep -iF -e '${name}' | head -60` : 'module -t avail 2>&1 | head -80',
+    conda_envs: 'conda env list 2>&1 | head -60',
+    gpu_types: "sinfo -h -o '%P|%G|%D' 2>&1 | grep -i gpu | sort -u | head -60",
+    disk_quota: '(command -v myquota >/dev/null && myquota) 2>&1 | head -40 || true; df -h "$HOME" 2>&1 | tail -n +1 | head -5',
+    which: `command -v '${name}' || echo "not found on PATH: ${name}"`,
+  };
+  // modules and conda come from the login profiles, so they need a login shell; the rest also work in the persistent shell.
+  const login = ['modules', 'conda_envs', 'which', 'disk_quota'].includes(what);
+  try {
+    const out = await sshExec(cmds[what], 20000, { login });
+    const hint = { modules: 'Put the module lines in HPC_PREAMBLE or in the script.', conda_envs: 'Activate with `conda activate <name>` in HPC_PREAMBLE.', gpu_types: 'Format: partition|gres|nodes. Pass the type as gpu_type, e.g. gpu_type "a100".' }[what];
+    return { content: [{ type: 'text', text: `=== ${what}${name ? ` ${name}` : ''}${HPC_HOSTS.length > 1 ? ` (on ${SSH_HOST})` : ''} ===\n${out || '(nothing found)'}${hint ? `\n${hint}` : ''}` }] };
+  } catch (e) {
+    return refuseText(`cluster_probe ${what} failed: ${sbatchCause(e)}`);
+  }
+});
 
 server.tool('cluster_snapshot', 'One-call state of your work on the cluster: running and pending jobs (time left, CPUs, memory, QoS, node or pending reason), usage against the QoS pool and your per-user cap, and ⚠ warnings (pool nearly full, job that will never start, failed query). Read-only. Call it before submitting a batch.', {}, async () => {
   const text = await snapshotText(null);

@@ -185,6 +185,10 @@ Summarize your usage over a period: job counts, compute hours, GPU jobs, peak me
 
 ---
 
+### cluster_probe
+
+Read-only lookups that an agent would do first on a login node, with no free-form command. `what` is one of `modules` (optional `name` filter), `conda_envs`, `gpu_types` (partition, GPU type names, node counts: use the name as `gpu_type`), `disk_quota` (`myquota` where it exists, plus `df` of home) or `which` (`name` required). `name` is limited to `[\w.+/-]{1,64}`. It uses a login shell, so `module` and `conda` work. An unknown parameter name on any tool is refused with the valid names and a "did you mean".
+
 ### cluster_snapshot
 One-call state of your work: your running and pending jobs (time left, CPUs, memory, QoS, node or pending reason), your usage against the QoS pool and your per-user cap, and `⚠` warnings. Read-only; one remote command. `slurm_submit` appends the same snapshot, plus the new job's state and Slurm's pending reason in plain words with the estimated start.
 

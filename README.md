@@ -205,7 +205,7 @@ Submit existing `.slurm`/`.sh` files on the cluster without rebuilding the scrip
 ### 🖥️ Interactive SSH
 Start a tmux-based interactive SSH session for commands needing 2FA, confirmation prompts, or long-running monitoring.
 
-## Tools (29 with `HPC_TOOLS=full`; 19 listed by default; 17 in agent mode)
+## Tools (30 with `HPC_TOOLS=full`; 20 listed by default; 18 in agent mode)
 
 The default list leaves out ten tools an agent does not need: the human-driven tmux login (`terminal_*`, `ssh_interactive`), `template_save`, `template_list`, `resource_report` and `slurm_watches`. `HPC_TOOLS=full` lists them again. Every tool carries MCP hints (`readOnlyHint`, `destructiveHint`), so a client can auto-approve the read tools and still ask before `slurm_cancel`, `ssh_exec`, `ssh_write_file` or `sync_files`. The default list is about 4,200 tokens of tool definitions (`slurm_submit` alone is a quarter of it).
 
@@ -227,6 +227,7 @@ The default list leaves out ten tools an agent does not need: the human-driven t
 | | `cluster_info` | Get cluster info + queue estimate |
 | | `job_result` | One-call verdict for a finished job: exit code and reason, memory peak vs request, the job's own exit record, last log lines, ⚠ flags for "completed" jobs that did nothing |
 | | `job_wait` | Block until a job (or every task of an array) has finished, then return that verdict; one call instead of a polling loop |
+| | `cluster_probe` | Read-only lookups with no shell: `modules`, `conda_envs`, `gpu_types`, `disk_quota`, `which` |
 | | `cluster_snapshot` | Your jobs, pool and per-user usage, ⚠ warnings (also appended to every submit) |
 | | `cluster_switch` | Switch active cluster |
 | **Files** | `sync_files` | rsync between local and HPC |
