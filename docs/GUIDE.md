@@ -32,7 +32,7 @@ The Command Guard blocks patterns that silently break over SSH:
 
 ## Resource Management
 
-**Always check before submitting:**
+**Optional before submitting** (a submit already checks the history and warns when a request looks too big or too small):
 ```
 resource_check("my-job-name")
 ```

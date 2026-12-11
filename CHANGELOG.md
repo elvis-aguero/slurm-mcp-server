@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed (beta-tester report)
+- An unknown argument is now an error. Before, the SDK dropped it and the job ran with the defaults (`time_limit`, `memory`, `gpu` were ignored; `template` in the lean list was ignored).
+- Reusing a `request_id` for a different request returns `isError: true`.
+- Exit 137 counts as a remote timeout only when the command ran close to its limit (137 is also an OOM kill or `scancel -9`).
+- Docs: tool count 29 everywhere; `ssh_exec` is not a login shell; `resource_check` is optional; the no-history message no longer says "run a benchmark".
+
 ### Changed (fork: agent-first)
 - `nodes` defaults to 1 and `#SBATCH --nodes` is always written: `mem`, `gpus` and CPUs mean "per job" unless more nodes are asked for. `ntasks` without `nodes` is no longer counted as one node per task.
 - `slurm_submit` takes `wait_s`: submit and wait in one call (an earlier `job_run` tool copied the submit schema and dropped parameters, `force_new` and the different-request warning; one code path has none of that).

@@ -24,7 +24,7 @@ takes one network round trip. Measured on one real login node (read-only tools, 
 
 - `HPC_SHELL=legacy` goes back to one `ssh host bash --login -c` per command.
 - `HPC_SHELL_IDLE_MS` (default 600000) closes an idle shell; the next call reopens it.
-- `ssh_exec` always uses a login shell, so `module`, `conda activate` and aliases work there.
+- `ssh_exec` runs in the persistent shell (`bash --noprofile --norc`), so `module`, `conda activate` and aliases are NOT loaded: put that setup in `HPC_PREAMBLE`, or set `HPC_SHELL_LOGIN=1`.
 - A dead ControlMaster still fails fast and is never reconnected in the background.
 
 ## Guards for agents (this fork)

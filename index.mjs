@@ -1488,7 +1488,7 @@ const server = new McpServer({
   version: '2.2.0',
 }, {
   capabilities: { logging: {} },
-  instructions: 'SLURM HPC tools via SSH. 28 tools for job management, file sync, monitoring, and interactive sessions. Supports multi-cluster setups.',
+  instructions: 'SLURM HPC tools via SSH. 29 tools for job management, file sync, monitoring, and interactive sessions. Supports multi-cluster setups.',
 });
 
 // ---- Guards: tag + ledger, hard caps, agent mode (lib/wrapper.mjs, lib/ledger.mjs, lib/policy.mjs) -------------------------
@@ -1600,6 +1600,13 @@ server.tool = function(...toolArgs) {
   const toolName = typeof toolArgs[0] === 'string' ? toolArgs[0] : '';
   if (AGENT_MODE && AGENT_DENIED_TOOLS.has(toolName)) return undefined; // not registered: not listed, not callable
   if (!FULL_TOOLS && LEAN_HIDDEN.has(toolName)) return undefined;
+  // Unknown arguments are an error, never silently dropped: a mistyped name (time_limit for time) would otherwise submit with the defaults.
+  // The SDK strips unknown keys of a plain shape, so the shape is kept here and the registered tool gets a strict object instead.
+  let strictShape = null;
+  for (let i = 1; i < toolArgs.length; i++) {
+    const a = toolArgs[i];
+    if (a && typeof a === 'object' && !Array.isArray(a) && Object.values(a).every(v => v && typeof v.parse === 'function')) { strictShape = a; break; }
+  }
   const handlerIdx = toolArgs.findIndex(a => typeof a === 'function');
   if (handlerIdx >= 0) {
     if (TOOL_ANNOTATIONS[toolName]) toolArgs.splice(handlerIdx, 0, { ...TOOL_ANNOTATIONS[toolName] });
@@ -1625,7 +1632,9 @@ server.tool = function(...toolArgs) {
       return result;
     };
   }
-  return _origTool(...toolArgs);
+  const registered = _origTool(...toolArgs);
+  if (strictShape && registered && registered.inputSchema) registered.inputSchema = z.object(strictShape).strict();
+  return registered;
 };
 
 // --- SSH ---
@@ -2122,7 +2131,7 @@ server.tool('resource_check', 'Look up the resource usage of past jobs by job na
     // "Run a benchmark" only when both sources answered and found nothing —
     // an ssh/sacct failure is reported as such, not as missing history.
     if (sacct.status === 'empty' && (log.status === 'empty' || log.status === 'disabled')) {
-      return { content: [{ type: 'text', text: `No resource data for "${args.job_name}". Run a 1-seed benchmark first.` }] };
+      return { content: [{ type: 'text', text: `No resource data for "${args.job_name}". Submit the job once and let it finish: the history fills from finished jobs.` }] };
     }
 
     if (sacct.status === 'ok') sections.push(`=== SLURM sacct (last 7 days) ===\n${sacct.text}`);
@@ -2373,7 +2382,7 @@ const submitCore = (rawArgs) => withSubmitLock(submitLockKey(rawArgs), async () 
   const specFp = fingerprint({ host: SSH_HOST, user: SSH_USER, name: args.job_name, script: args.script, partition: args.partition, time: args.time, mem: memNone ? 'none' : args.mem, cpus: args.cpus_per_task ?? null, gpus: args.gpus ?? null, array: args.array ?? null, dependency: args.dependency ?? null, account: args.account ?? null, qos: args.qos ?? null, nodes: args.nodes ?? null, ntasks: args.ntasks ?? null, constraint: args.constraint ?? null, gpuType: args.gpu_type ?? null, outputDir: args.output_dir, workdir: effectiveWorkdir() });
   const requestId = args.request_id ?? specFp;
   const last = ledger.latest(SSH_HOST, requestId);
-  const existing = (job, how, still) => ({ content: [{ type: 'text', text: `NOT SUBMITTED AGAIN: request ${requestId} is already job ${job}${still ? ` (${still})` : ''} (${how}). ${args.request_id ? 'Same request_id = same job.' : 'An identical submission is still active; pass force_new=true to submit anyway.'}${args.request_id && last?.fp && last.fp !== specFp ? ' ⚠ This request_id was used for a DIFFERENT request (script or resources differ); nothing new was submitted. Use a new request_id for a new request.' : ''} Check it with slurm_status ${job}, or job_result ${job} once it has finished.` }] });
+  const existing = (job, how, still) => ({ content: [{ type: 'text', text: `NOT SUBMITTED AGAIN: request ${requestId} is already job ${job}${still ? ` (${still})` : ''} (${how}). ${args.request_id ? 'Same request_id = same job.' : 'An identical submission is still active; pass force_new=true to submit anyway.'}${args.request_id && last?.fp && last.fp !== specFp ? ' ⚠ This request_id was used for a DIFFERENT request (script or resources differ); nothing new was submitted. Use a new request_id for a new request.' : ''} Check it with slurm_status ${job}, or job_result ${job} once it has finished.` }], ...(args.request_id && last?.fp && last.fp !== specFp ? { isError: true } : {}) });
   if (!args.force_new && args.request_id && last?.jobId) return existing(last.jobId, 'found in the local ledger');
   const needsActive = !!lim && (lim.max_active_jobs != null || lim.max_active_cpus != null || lim.max_active_gpus != null);
   let rows = null;

@@ -284,7 +284,7 @@ describe('normal scenario', async () => {
   });
   test('resource_check with no history suggests a benchmark (B9)', async () => {
     const r = await s.call('resource_check', { job_name: 'train' });
-    assert.match(r.text, /No resource data for "train"\. Run a 1-seed benchmark first\./);
+    assert.match(r.text, /No resource data for "train"\. Submit the job once and let it finish/);
   });
   test('slurm_submit_file registers a watch', async () => {
     const r = await s.call('slurm_submit_file', { path: '/home/u/proj/run.slurm' });
@@ -1921,6 +1921,18 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     } finally { await s.stop(); }
   });
 
+  test('an unknown argument is an error and submits nothing (a mistyped name must not run with defaults)', async () => {
+    const s = await startServer({ env: mkEnv({}) });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', time_limit: '10:00:00', memory: '64G', gpu: 8, request_id: 'typo-1' });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /time_limit|memory|gpu/);
+      assert.doesNotMatch(r.text, /Submitted batch job/);
+      const r2 = await s.call('slurm_submit', { script: 'echo hi', template: 'nope' });
+      assert.equal(r2.isError, true, 'template is not a parameter of the default list: it is refused, not dropped');
+    } finally { await s.stop(); }
+  });
+
   test('job_wait: returns the verdict of a finished job; a running job ends the wait with its state; an array gives the tally', async () => {
     const gate = join(mkdtempSync(join(tmpdir(), 'wait-gate-')), 'go');
     const s = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '100', FAKE_RUNNING_UNTIL: gate }) });
@@ -2240,6 +2252,7 @@ describe('review findings (adversarial review of the guards)', () => {
       await s.call('slurm_submit', { script: 'echo one', job_name: 'a', request_id: 'same' });
       const r = await s.call('slurm_submit', { script: 'echo two', job_name: 'a', request_id: 'same', mem: '8G' });
       assert.match(r.text, /used for a DIFFERENT request.*Use a new request_id/);
+      assert.equal(r.isError, true, 'a different request under a used id is a refusal, not a success');
       assert.equal(sbatchExecs(s).length, 1);
     } finally { await s.stop(); }
   });
