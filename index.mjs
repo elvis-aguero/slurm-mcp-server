@@ -2790,7 +2790,7 @@ server.tool('job_result', 'Verdict for a finished job in one call: exit code and
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const WAIT_MAX_S = 600;
 
-server.tool('job_wait', `Block until a job has finished, then return its verdict (same text as job_result). One call replaces a polling loop. For an array, waits for EVERY task and returns the ok/failed tally. If the job is still running after timeout_s (default 45, max ${WAIT_MAX_S}), it returns the current state and the job keeps running: call job_wait again. Works on sites without accounting (it asks the queue instead). Read-only.`, {
+server.tool('job_wait', `Block until a job has finished, then return its verdict (same text as job_result). One call replaces a polling loop. For an array, waits for EVERY task and returns the ok/failed tally. If the job is still running after timeout_s (default 45, max ${WAIT_MAX_S}), it returns the current state and the job is unaffected: call job_wait again. Works on sites without accounting (it asks the queue instead). Read-only.`, {
   job_id: z.string().describe('Job ID "12345" (a whole array too), or one array task "12345_3"'),
   timeout_s: z.number().optional().describe(`Longest wait in this call, 1-${WAIT_MAX_S} seconds (default 45: many clients cancel a tool call after about 60 s)`),
 }, async (args) => {
@@ -2838,7 +2838,7 @@ server.tool('job_wait', `Block until a job has finished, then return its verdict
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         const st = sum ? (sum.isArray ? `${sum.ok + sum.failed} of ${sum.total} tasks finished${sum.running ? ', some running' : ''}` : baseState(sum.states[0])) : (queued ? `${queued}${noAcct ? ' (from the queue: this site has no accounting)' : ''}` : 'not yet reported');
-        return { content: [{ type: 'text', text: `STILL NOT FINISHED after ${Math.round((Date.now() - t0) / 1000)} s: job ${jid}: ${st}. The job keeps running. Call job_wait ${jid} again, or slurm_status ${jid}.` }] };
+        return { content: [{ type: 'text', text: `STILL NOT FINISHED after ${Math.round((Date.now() - t0) / 1000)} s: job ${jid}: ${st}. This wait did not change the job. Call job_wait ${jid} again, or slurm_status ${jid}.` }] };
       }
       await sleepMs(Math.min(delay, remaining));
       delay = Math.min(delay * 1.5, stepMs * 10);
