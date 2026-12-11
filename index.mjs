@@ -2902,7 +2902,7 @@ async function sessionRows() {
     const f = l.split('|');
     if (f.length < 5 || !/^\d+$/.test(f[0].trim())) continue;
     const c = parseComment(f.slice(4).join('|').trim());
-    if (c?.tag !== TAG || !String(c.requestId).startsWith('sess-')) continue;
+    if (c?.tag !== TAG || !String(c.requestId).startsWith('sess-') || /^(COMPLETING|COMPLETED|CANCELLED|FAILED|TIMEOUT)$/.test(f[1].trim())) continue;
     rows.push({ id: f[0].trim(), state: f[1].trim(), node: f[2].trim(), left: f[3].trim(), name: String(c.requestId).slice(5) });
   }
   return rows;
@@ -2957,7 +2957,26 @@ server.tool('session_start', 'Open a shell-like session: hold ONE compute node s
     if (cur?.state === 'RUNNING' || (!cur && Date.now() - startedAt > 15000) || Date.now() >= deadline) break;
     await sleepMs(Math.min(3000, Math.max(250, deadline - Date.now())));
   }
-  if (cur?.state === 'RUNNING') return { content: [{ type: 'text', text: `${note}\nRUNNING on ${cur.node}, ${cur.left} left. Run commands with session_exec session:"${name}". End it with session_stop when finished (it ends by itself at the time limit).` }] };
+  if (cur?.state === 'RUNNING') {
+    // Capture the environment ONCE (login shell + modules + conda), on the node, into a node-local file. Every session_exec then sources it
+    // instead of running a login shell, `module load` and `conda activate` again: about 4 s saved per command on Oscar (measured).
+    let envNote = '';
+    const envFile = `/tmp/slurm-mcp-sess-${id}.env`;
+    const pre = [
+      ...(modules?.length ? [`module load ${modules.join(' ')} || { echo "slurm-mcp: module load failed: ${modules.join(' ')}" >&2; exit 97; }`] : []),
+      ...(conda_env ? [`eval "$(conda shell.bash hook)" && conda activate '${conda_env}' || { echo "slurm-mcp: conda env not found: ${conda_env}" >&2; exit 98; }`] : []),
+    ];
+    const capture = [
+      ...pre,
+      `{ export -p | grep -Ev '^declare -x (PWD|OLDPWD|SHLVL|_|TERM|SLURM_[A-Z_]*)='; for f in $(declare -F | awk '{print $3}' | grep -E '^(_*module|_*ml|_*conda|_*lmod|clearMT|clearLMOD)'); do declare -f "$f"; done; } > '${envFile}'`,
+    ].join('\n');
+    try {
+      const out = await sshExec(`TERM=dumb srun --jobid=${id} --overlap --nodes=1 --ntasks=1 bash -l -c "$(printf %s '${Buffer.from(capture).toString('base64')}' | base64 -d)" 2>&1; echo "__SM_RC__=$?"`, 120000);
+      const rc = /__SM_RC__=(\d+)/.exec(out)?.[1];
+      if (rc === '0') { sessions[sessKey(id)].envfile = envFile; saveSessions(sessions); } else envNote = `\n⚠ The environment could not be prepared (${out.replace(/__SM_RC__=\d+/, '').replace(/^TERM environment variable not set\.\n?/gm, '').trim().slice(0, 300) || `exit ${rc}`}). The session is open; fix the name and open a new one, or commands run in a plain login shell (slow).`;
+    } catch (e) { envNote = `\n⚠ The environment could not be prepared (${briefSshError(e)}); commands will run in a plain login shell (slow).`; }
+    return { content: [{ type: 'text', text: `${note}\nRUNNING on ${cur.node}, ${cur.left} left.${envNote} Run commands with session_exec session:"${name}". End it with session_stop when finished (it ends by itself at the time limit).` }] };
+  }
   if (!cur) return refuseText(`${note}\nThe holder job is not in the queue any more: it may have failed to start. Check job_result ${id}.`);
   return { content: [{ type: 'text', text: `${note}\nStill ${cur.state} after ${wait} s (the queue is busy). The session keeps waiting: call session_list, then session_exec once it is RUNNING. session_stop cancels it.` }] };
 });
@@ -2983,20 +3002,19 @@ server.tool('session_exec', 'Run ONE command in an open session, on its compute 
   if (!/^[\w.-]{1,64}$/.test(node)) return refuseText(`session_exec refused: the node name "${s.node}" is not usable for the location check. The command was NOT run.`);
   const startDir = args.cwd ?? rec.cwd ?? effectiveWorkdir() ?? null;
   const pre = [];
-  if (rec.modules?.length) pre.push(`module load ${rec.modules.join(' ')} || { echo "slurm-mcp: module load failed: ${rec.modules.join(' ')}" >&2; exit 97; }`);
-  if (rec.conda_env) pre.push(`eval "$(conda shell.bash hook)" && conda activate '${rec.conda_env}' || { echo "slurm-mcp: conda env not found: ${rec.conda_env}" >&2; exit 98; }`);
+  if (rec.envfile) pre.push(`. '${rec.envfile}' 2>/dev/null || { echo "slurm-mcp: the session environment file is missing; stop and start the session again" >&2; exit 96; }`);
+  else if (rec.modules?.length) pre.push(`module load ${rec.modules.join(' ')} || { echo "slurm-mcp: module load failed: ${rec.modules.join(' ')}" >&2; exit 97; }`);
+  if (!rec.envfile && rec.conda_env) pre.push(`eval "$(conda shell.bash hook)" && conda activate '${rec.conda_env}' || { echo "slurm-mcp: conda env not found: ${rec.conda_env}" >&2; exit 98; }`);
   // The location check runs first: the command must be on the allocated node, never the login node.
   const inner = [
     `[ "$(hostname -s)" = '${node}' ] || { echo "__SM_WRONGHOST__=$(hostname -s)"; exit 99; }`,
     ...pre,
     startDir ? `cd -- '${startDir.replace(/'/g, "'\\''")}' 2>/dev/null || echo "slurm-mcp: cannot cd to the saved directory; staying in $PWD" >&2` : ':',
-    `( ${args.command}\n)`,
-    '__sm_rc=$?',
-    'echo "__SM_CWD__=$PWD"',
-    'exit $__sm_rc',
+    `trap 'echo "__SM_CWD__=$PWD"' EXIT`, // prints where the command ended, also after its own "exit N"
+    args.command,
   ].join('\n');
   const b64 = Buffer.from(inner).toString('base64');
-  const remote = `srun --jobid=${s.id} --overlap --nodes=1 --ntasks=1 timeout -k 5 ${t} bash -l -c "$(printf %s '${b64}' | base64 -d)" 2>&1; echo "__SM_RC__=$?"`;
+  const remote = `TERM=dumb srun --jobid=${s.id} --overlap --nodes=1 --ntasks=1 timeout -k 5 ${t} bash ${rec.envfile ? '--noprofile --norc' : '-l'} -c "$(printf %s '${b64}' | base64 -d)" 2>&1; echo "__SM_RC__=$?"`;
   const t0 = Date.now();
   let raw;
   try { raw = await sshExec(remote, (t + 30) * 1000, { maxBuffer: 8 * 1024 * 1024 }); } catch (e) {
@@ -3008,7 +3026,8 @@ server.tool('session_exec', 'Run ONE command in an open session, on its compute 
   if (wrong) return refuseText(`session_exec REFUSED: the step ran on ${wrong[1]}, not on the allocated node ${node}. The command was NOT run.`);
   const cwdM = /__SM_CWD__=(.*)$/m.exec(raw);
   if (cwdM) { sessions[sessKey(s.id)] = { ...rec, cwd: cwdM[1].trim() }; try { saveSessions(sessions); } catch { /* the cwd is a convenience */ } }
-  let body = raw.replace(/^__SM_CWD__=.*\n?/m, '').replace(/__SM_RC__=\d+\s*$/, '').replace(/\n+$/, '');
+  // site login-shell noise and srun's own "Exited with exit code" line (the exit code is in the first line of this reply)
+  let body = raw.replace(/^__SM_CWD__=.*\n?/m, '').replace(/__SM_RC__=\d+\s*$/, '').replace(/^TERM environment variable not set\.\n?/gm, '').replace(/^srun: error: \S+: task \d+: Exited with exit code \d+\n?/gm, '').replace(/\n+$/, '');
   if (body.length > SESSION_OUT_MAX) body = `${body.slice(0, SESSION_OUT_MAX / 2)}\n... [${body.length - SESSION_OUT_MAX} characters cut] ...\n${body.slice(-SESSION_OUT_MAX / 2)}`;
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
   const head = rc === 0 ? `exit 0 on ${node} (${secs} s)` : rc === 124 ? `TIMED OUT after ${t} s on ${node}: the command was killed (exit 124)` : rc === null ? `exit status unknown on ${node} (${secs} s): the output may be cut` : `exit ${rc} on ${node} (${secs} s)`;

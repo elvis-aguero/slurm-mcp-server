@@ -8,7 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 - `slurm_submit` takes `modules` (list, loaded with `module load`) and `conda_env` (name or path, `conda activate`). They run after the site preamble and before the script. A failed module stops the job with exit 97, a failed env with exit 98, each with a clear log line.
-- `session_start`, `session_exec`, `session_list`, `session_stop`: a shell-like session on one held compute node. `session_exec` runs a command with `srun --overlap` on that node (a hostname check runs first), keeps the working directory between commands, applies the session's `modules` / `conda_env`, and returns the exit code. The holder job ends at its time limit; at most 2 sessions (`HPC_MAX_SESSIONS`). Not registered in agent mode.
+- `session_start`, `session_exec`, `session_list`, `session_stop`: a shell-like session on one held compute node. `session_exec` runs a command with `srun --overlap` on that node (a hostname check runs first), keeps the working directory between commands, returns the exit code, and applies the session's `modules` / `conda_env` from an environment captured once at start (about 0.3 s per command on Oscar, measured live; a login shell per command took 5 s). The holder job ends at its time limit; at most 2 sessions (`HPC_MAX_SESSIONS`). Not registered in agent mode.
 - `cluster_probe` (checked read-only on Oscar): read-only lookups with no shell (`modules`, `conda_envs`, `gpu_types`, `disk_quota`, `which`), so an agent can check the setup a job needs before it spends a job on it.
 
 ### Changed

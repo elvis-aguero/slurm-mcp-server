@@ -1983,14 +1983,20 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       const r = await s.call('session_exec', { session: 'dev', command: 'echo hi && pwd' });
       assert.equal(r.isError, false, r.text);
       assert.match(r.text, /^exit 0 on n1/); assert.match(r.text, /FAKE-NODE-RAN: echo hi && pwd/); assert.match(r.text, /cwd \/w\/proj/);
-      const stepCmd = execs(s).map((e) => e.cmd).filter((c) => /^srun --jobid=/.test(c)).pop();
+      const stepCmd = execs(s).map((e) => e.cmd).filter((c) => /^(TERM=\S+ )?srun --jobid=/.test(c)).pop();
       assert.match(stepCmd, /--overlap/); assert.match(stepCmd, /timeout -k 5 120 /);
       const script = Buffer.from(/printf %s '([^']+)'/.exec(stepCmd)[1], 'base64').toString();
-      assert.match(script, /module load miniforge3/); assert.match(script, /conda activate 'ml'/);
-      assert.ok(script.indexOf('hostname -s') < script.indexOf('module load'), 'the location check comes first');
+      assert.match(script, /trap 'echo "__SM_CWD__=\$PWD"' EXIT/); assert.doesNotMatch(script, /\n\( /, 'no subshell: a cd must persist'); 
+      // the environment is captured ONCE at start (login shell, module, conda) and only sourced per command
+      const steps = execs(s).map((e) => e.cmd).filter((c) => /srun --jobid=/.test(c));
+      const capture = Buffer.from(/printf %s '([^']+)'/.exec(steps[0])[1], 'base64').toString();
+      assert.match(steps[0], /bash -l -c/); assert.match(capture, /module load miniforge3/); assert.match(capture, /conda activate 'ml'/); assert.match(capture, /export -p/);
+      assert.match(stepCmd, /bash --noprofile --norc -c/);
+      assert.doesNotMatch(script, /module load|conda activate/); assert.match(script, /\. '\/tmp\/slurm-mcp-sess-\d+\.env'/);
+      assert.ok(script.indexOf('hostname -s') < script.indexOf(". '/tmp/"), 'the location check comes first');
       // the second command starts where the first ended
       await s.call('session_exec', { session: 'dev', command: 'ls' });
-      const second = Buffer.from(/printf %s '([^']+)'/.exec(execs(s).map((e) => e.cmd).filter((c) => /^srun --jobid=/.test(c)).pop())[1], 'base64').toString();
+      const second = Buffer.from(/printf %s '([^']+)'/.exec(execs(s).map((e) => e.cmd).filter((c) => /^(TERM=\S+ )?srun --jobid=/.test(c)).pop())[1], 'base64').toString();
       assert.match(second, /cd -- '\/w\/proj'/);
       // same name again returns the open session; a second one fits; a third is refused at the limit
       assert.match((await s.call('session_start', { name: 'dev' })).text, /already open/);
@@ -2029,7 +2035,19 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       assert.match(a.text, /Still PENDING/);
       const r = await s.call('session_exec', { session: 'a', command: 'ls' });
       assert.equal(r.isError, true); assert.match(r.text, /PENDING, not RUNNING[\s\S]*NOT run/);
-      assert.equal(execs(s).filter((e) => /^srun /.test(e.cmd)).length, 0, 'nothing was run on the cluster');
+      assert.equal(execs(s).filter((e) => /srun /.test(e.cmd)).length, 0, 'nothing was run on the cluster');
+    } finally { await s.stop(); }
+  });
+
+  test('session_start: when the environment cannot be captured, it says so and commands fall back to a login shell with the modules', async () => {
+    const s = await startServer({ env: mkEnv({ FAKE_DYNAMIC_JOBS: '1', FAKE_SRUN_RC: '97' }) });
+    try {
+      const a = await s.call('session_start', { name: 'a', modules: ['nosuch'] });
+      assert.match(a.text, /RUNNING on n1[\s\S]*environment could not be prepared/);
+      await s.call('session_exec', { session: 'a', command: 'ls' });
+      const cmd = execs(s).map((e) => e.cmd).filter((c) => /srun --jobid=/.test(c)).pop();
+      assert.match(cmd, /bash -l -c/);
+      assert.match(Buffer.from(/printf %s '([^']+)'/.exec(cmd)[1], 'base64').toString(), /module load nosuch/);
     } finally { await s.stop(); }
   });
 

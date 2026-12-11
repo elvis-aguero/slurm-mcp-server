@@ -261,14 +261,14 @@ if (/^scancel '\d+'$/.test(cmd) && process.env.FAKE_DYNAMIC_JOBS === '1' && LOG)
   appendFileSync(`${LOG}.cancelled`, cmd.match(/\d+/)[0] + '\n');
   out('');
 }
-if (/^srun --jobid=(\d+) --overlap /.test(cmd)) {
+if (/^(TERM=\S+ )?srun --jobid=(\d+) --overlap /.test(cmd)) {
   const b64 = (cmd.match(/printf %s '([A-Za-z0-9+/=]+)'/) || [])[1] || '';
   const script = Buffer.from(b64, 'base64').toString();
   const want = (script.match(/hostname -s\)" = '([^']+)'/) || [])[1];
   const host = process.env.FAKE_SRUN_HOST || want;
   if (host !== want) out(`__SM_WRONGHOST__=${host}\n__SM_RC__=99`);
   const rc = Number(process.env.FAKE_SRUN_RC || 0);
-  const user = (script.match(/^\( ([\s\S]*)\n\)$/m) || [])[1] || '';
+  const user = (script.match(/^trap '[^\n]*\n([\s\S]*)$/m) || [])[1] || '';
   out(`FAKE-NODE-RAN: ${user}\n__SM_CWD__=${process.env.FAKE_SRUN_CWD || '/w/proj'}\n__SM_RC__=${rc}`);
 }
 if (/^echo '###sacct'/.test(cmd)) {
