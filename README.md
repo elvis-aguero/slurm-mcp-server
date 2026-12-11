@@ -31,7 +31,7 @@ takes one network round trip. Measured on one real login node (read-only tools, 
 
 | Setting | Effect |
 |---|---|
-| `HPC_LIMITS` | Hard caps checked before every `sbatch`: JSON keyed by ssh host or `"*"`, or `@/path/limits.json`. Keys: `partitions`, `max_time`, `max_mem`, `max_cpus`, `max_gpus` (per task), `max_array_tasks`, `max_active_jobs`, `max_active_cpus`, `max_active_gpus` (GPUs per task x tasks, plus those already running). With several hosts, every host needs an entry or a `"*"` default. A mistyped key stops the server at start. A cap that cannot be checked (live usage unreadable) refuses the submit. |
+| `HPC_LIMITS` | Hard caps checked before every `sbatch`: JSON keyed by ssh host or `"*"`, or `@/path/limits.json`. Keys: `partitions`, `max_time`, `max_mem`, `max_cpus`, `max_gpus` (per job: GPUs per node x nodes), `max_nodes`, `max_array_tasks`, `max_active_jobs`, `max_active_cpus`, `max_active_gpus` (GPUs per job x tasks, plus those already running), `accounts` and `qos` (lists a per-call `account` or `qos` must come from). `max_mem` counts `--mem` per node x nodes; `max_cpus` counts `ntasks` x `cpus_per_task`. With several hosts, every host needs an entry or a `"*"` default. A mistyped key stops the server at start. A cap that cannot be checked (live usage unreadable) refuses the submit. |
 | `HPC_AGENT_MODE=1` | Fixed verbs only. `ssh_exec`, `ssh_interactive`, `terminal_*` and `slurm_submit_file` are not registered. Needs `HPC_AGENT_ROOT` (remote directory) and `HPC_AGENT_LOCAL_ROOT` (local directory): remote paths and local paths (symlinks resolved) are confined to them, `sync_files delete` is refused, and `slurm_cancel` works only on jobs this tool submitted under `HPC_TAG`. |
 | `HPC_SHELL_LOGIN=1` | Start the persistent shell from a login shell, for sites that put the Slurm commands on `PATH` only in profile scripts (the failure is loud: `squeue: command not found`, with a hint). |
 | `HPC_LEDGER` | Path of the local ledger (default `~/.claude/slurm-mcp-ledger.jsonl`): which jobs this tool submitted, and the idempotency record of each request id. If it is lost, a retry of a still-active job is still found on the cluster by its `--comment`; a retry of a finished job is not recognised. |
@@ -204,7 +204,7 @@ Submit existing `.slurm`/`.sh` files on the cluster without rebuilding the scrip
 ### 🖥️ Interactive SSH
 Start a tmux-based interactive SSH session for commands needing 2FA, confirmation prompts, or long-running monitoring.
 
-## Tools (28; 19 in agent mode)
+## Tools (29; 20 in agent mode)
 
 | Category | Tool | Description |
 |----------|------|-------------|
@@ -222,6 +222,8 @@ Start a tmux-based interactive SSH session for commands needing 2FA, confirmatio
 | | `resource_check` | Check historical resource usage |
 | | `resource_report` | Summarize usage over time period |
 | | `cluster_info` | Get cluster info + queue estimate |
+| | `job_result` | One-call verdict for a finished job: exit code and reason, memory peak vs request, the job's own exit record, last log lines, ⚠ flags for "completed" jobs that did nothing |
+| | `job_wait` | Block until a job (or every task of an array) has finished, then return that verdict; one call instead of a polling loop |
 | | `cluster_snapshot` | Your jobs, pool and per-user usage, ⚠ warnings (also appended to every submit) |
 | | `cluster_switch` | Switch active cluster |
 | **Files** | `sync_files` | rsync between local and HPC |

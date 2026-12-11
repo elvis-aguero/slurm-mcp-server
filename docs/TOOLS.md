@@ -99,10 +99,16 @@ Submit a SLURM batch job with automatic resource checking.
 | dependency | string | ❌ | — | e.g. `afterok:12345`, `afterany:12345_2`, `singleton` (comma-separated list allowed; `after*` types need at least one job id) |
 | template | string | ❌ | — | Saved template to use as defaults (unknown name → error) |
 | preamble | boolean | ❌ | true | Inject `HPC_PREAMBLE` (primary cluster only). A template's string `preamble` is injected regardless, after `HPC_PREAMBLE` and before `cd` |
+| account | string | ❌ | `SLURM_ACCOUNT` | Account to charge for this job (`--account`). For clusters with several allocations (ACCESS). Under `HPC_LIMITS` or agent mode it must be in the `accounts` list, or equal to a configured `SLURM_ACCOUNT` |
+| qos | string | ❌ | — | `--qos`. Under `HPC_LIMITS` or agent mode it must be in the `qos` list; with no list, it is refused |
+| nodes | number | ❌ | — | `--nodes`. `--mem` and the GPUs are per node, and the caps multiply by it |
+| ntasks | number | ❌ | — | `--ntasks` (MPI-style). CPUs for the caps = `ntasks` x `cpus_per_task`. With `ntasks` and no `nodes`, caps assume one node per task: pass `nodes` to say otherwise |
+| constraint | string | ❌ | — | `--constraint`, e.g. `a100` or `skylake\|cascade`. Allowed characters: letters, digits, `_ . - : & \| ( ) [ ] *` |
+| gpu_type | string | ❌ | — | GPU model: `gpus: 2, gpu_type: "a100"` writes `--gres=gpu:a100:2`. Needs `gpus` >= 1. Names are site-specific (`sinfo -o %G`) |
 
 **Features:**
 - Every parameter is validated against a whitelist; invalid input returns an error instead of a broken script
-- `#SBATCH --account` is written only when `SLURM_ACCOUNT` is set (for the active cluster)
+- `#SBATCH --account` is written when the `account` parameter or `SLURM_ACCOUNT` (for the active cluster) is set
 - Auto-checks resource history before submitting
 - Workdir guard prevents wrong-directory submissions
 - Logs go to `slurm_%j.out`, or `slurm_%A_%a.out` for arrays
@@ -186,6 +192,13 @@ The warnings are the point: a pool at 90% or more of its CPU limit (new jobs wil
 Site commands: set `HPC_SNAPSHOT_HOOKS` (separator `;;`, e.g. `myquota;;myaccount`) to run extra commands inside the same remote call. Their output is shown verbatim. Each runs in its own `bash -c`, so a malformed hook breaks only its own output. They come from the operator's environment, never from the agent.
 
 **Parameters:** None
+
+---
+
+### job_wait
+Block until a job has finished, then return the same verdict as `job_result`. One call replaces a polling loop. For an array it waits for every task and returns the `ok / failed` tally. If the job is still running after `timeout_s` it returns the current state and the job keeps running: call it again. Polling uses one `sacct` call every 3 s, slowing to 30 s (`HPC_WAIT_POLL_MS` sets the first interval). Three failed queries in a row end the wait with an error that says the job may still be running. Four polls with no accounting record end it with "Slurm accounting does not report job N". Read-only; ownership-gated in agent mode.
+
+**Parameters:** `job_id` (`12345`, a whole array, or one task `12345_3`), `timeout_s` (1 to 600, default 120)
 
 ---
 

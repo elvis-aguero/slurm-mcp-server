@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added (fork)
+- `job_wait`: blocks until a job (or every task of an array) has finished, then returns the `job_result` verdict or the array tally. A timeout returns the state and leaves the job running.
+- `slurm_submit` options: `account` (per job), `qos`, `nodes`, `ntasks`, `constraint`, `gpu_type`. Caps follow them: `--mem` and GPUs count per node x nodes, CPUs count `ntasks` x `cpus_per_task`, new keys `max_nodes`, `accounts`, `qos`. Under caps or agent mode, a per-call account or QOS outside the operator's lists is refused (it decides who pays).
+
 ### Fixed (fork: adversarial review round 3, on a verified copy)
 - Active-usage caps (`max_active_*`) were advisory under parallel tool calls: submits on a host are now serialized by a lock shared across processes (`lib/lock.mjs`);
   the same lock stops two sessions with one request id from both reaching sbatch.

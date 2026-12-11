@@ -2258,6 +2258,8 @@ async function partitionLimitHints(args, timeSec) {
 // shell line of a generated script, so anything outside these shapes is
 // rejected rather than escaped.
 const RE_JOB_NAME = /^[\w.-]{1,64}$/;
+const RE_SLURM_NAME = /^(?!-)[\w.-]{1,64}$/;
+const RE_CONSTRAINT = /^[\w.&|()\[\]*:-]{1,128}$/;
 // RE_PARTITION is defined next to SLURM_DEFAULT_PARTITION (same whitelist).
 const RE_MEM = /^\d+[KMGT]?$/;
 // Ranges may carry a step ("1-10:2"), as sbatch accepts.
@@ -2277,6 +2279,12 @@ function validateSubmitArgs(args) {
   if (args.array != null && !RE_ARRAY.test(String(args.array))) errs.push(`array "${args.array}" must look like 1-10, 1,3,5-7, 1-10:2 or 1-100%5`);
   if (args.dependency != null && !RE_DEPENDENCY.test(String(args.dependency))) errs.push(`dependency "${args.dependency}" must look like afterok:12345, afterany:12345_1,afterok:67890 or singleton`);
   if (!Number.isInteger(args.gpus) || args.gpus < 0) errs.push(`gpus must be a non-negative integer`);
+  if (args.account != null && !RE_SLURM_NAME.test(String(args.account))) errs.push(`account "${args.account}" must match ${RE_SLURM_NAME}`);
+  if (args.qos != null && !RE_SLURM_NAME.test(String(args.qos))) errs.push(`qos "${args.qos}" must match ${RE_SLURM_NAME}`);
+  if (args.gpu_type != null && !RE_SLURM_NAME.test(String(args.gpu_type))) errs.push(`gpu_type "${args.gpu_type}" must match ${RE_SLURM_NAME}`);
+  if (args.gpu_type != null && !(args.gpus > 0)) errs.push('gpu_type needs gpus >= 1');
+  if (args.constraint != null && !RE_CONSTRAINT.test(String(args.constraint))) errs.push(`constraint "${args.constraint}" must match ${RE_CONSTRAINT}`);
+  for (const k of ['nodes', 'ntasks']) if (args[k] != null && (!Number.isInteger(args[k]) || args[k] < 1 || args[k] > 100000)) errs.push(`${k} must be an integer from 1 to 100000`);
   if (args.cpus_per_task != null && (!Number.isInteger(args.cpus_per_task) || args.cpus_per_task < 0)) errs.push(`cpus_per_task must be a non-negative integer`);
   const odErr = validatePath(String(args.output_dir), 'output_dir') || (/['"\s]/.test(String(args.output_dir)) ? 'output_dir contains quotes or whitespace' : null);
   if (odErr) errs.push(odErr);
@@ -2315,6 +2323,12 @@ server.tool('slurm_submit',
   preamble: z.boolean().optional().default(true).describe('Include HPC_PREAMBLE (module loads/conda env) in the job script. Set false for generic jobs that do not need the project environment.'),
   request_id: z.string().optional().describe('Idempotency key [A-Za-z0-9_.-]{1,64}. Submitting again with the same request_id returns the existing job instead of a second one. Pass one on every submit: a retry after a lost answer is then safe.'),
   force_new: z.boolean().optional().describe('Submit even if an identical job is still active (a retry guard is on by default).'),
+  account: z.string().optional().describe('Slurm account to charge, for this job only (default: SLURM_ACCOUNT). Needed on clusters with several allocations (ACCESS). With caps or agent mode it must be listed in HPC_LIMITS "accounts" or in SLURM_ACCOUNT.'),
+  qos: z.string().optional().describe('Slurm QOS. With caps or agent mode it must be listed in HPC_LIMITS "qos".'),
+  nodes: z.number().optional().describe('Number of nodes (--nodes). --mem and the GPUs are PER NODE.'),
+  ntasks: z.number().optional().describe('Number of tasks (--ntasks), for MPI-style jobs. Total CPUs = ntasks x cpus_per_task.'),
+  constraint: z.string().optional().describe('Node features (--constraint), e.g. "a100" or "skylake|cascade". Letters, digits, _ . - : & | ( ) [ ] *'),
+  gpu_type: z.string().optional().describe('GPU model for --gres, e.g. "a100" gives --gres=gpu:a100:<gpus>. Needs gpus >= 1. Names are cluster-specific: see cluster_info / sinfo -o %G.'),
 }, (rawArgs) => withSubmitLock(submitLockKey(rawArgs), async () => {
   // Defaults — template values override these, user explicit values override template
   const DEFAULTS = { job_name: 'slurm-job', partition: defaultPartition(), gpus: defaultGpus(), mem: '4G', time: '00:15:00', output_dir: 'results/logs' };
@@ -2361,7 +2375,7 @@ server.tool('slurm_submit',
   if ((AGENT_MODE || lim) && hasSbatchDirective(args.script)) return refuseText('Submit rejected: the script contains #SBATCH lines. Pass resources (time, mem, gpus, cpus_per_task, array, partition) as parameters; lines inside the script are not applied.');
 
   // ---- retry guard and hard caps: before any costly query, with ONE squeue call shared by both ----
-  const specFp = fingerprint({ host: SSH_HOST, user: SSH_USER, name: args.job_name, script: args.script, partition: args.partition, time: args.time, mem: memNone ? 'none' : args.mem, cpus: args.cpus_per_task ?? null, gpus: args.gpus ?? null, array: args.array ?? null, dependency: args.dependency ?? null, outputDir: args.output_dir, workdir: effectiveWorkdir() });
+  const specFp = fingerprint({ host: SSH_HOST, user: SSH_USER, name: args.job_name, script: args.script, partition: args.partition, time: args.time, mem: memNone ? 'none' : args.mem, cpus: args.cpus_per_task ?? null, gpus: args.gpus ?? null, array: args.array ?? null, dependency: args.dependency ?? null, account: args.account ?? null, qos: args.qos ?? null, nodes: args.nodes ?? null, ntasks: args.ntasks ?? null, constraint: args.constraint ?? null, gpuType: args.gpu_type ?? null, outputDir: args.output_dir, workdir: effectiveWorkdir() });
   const requestId = args.request_id ?? specFp;
   const last = ledger.latest(SSH_HOST, requestId);
   const existing = (job, how, still) => ({ content: [{ type: 'text', text: `NOT SUBMITTED AGAIN: request ${requestId} is already job ${job}${still ? ` (${still})` : ''} (${how}). ${args.request_id ? 'Same request_id = same job.' : 'An identical submission is still active; pass force_new=true to submit anyway.'}${args.request_id && last?.fp && last.fp !== specFp ? ' ⚠ This request_id was used for a DIFFERENT request (script or resources differ); nothing new was submitted. Use a new request_id for a new request.' : ''} Check it with slurm_status ${job}, or job_result ${job} once it has finished.` }] });
@@ -2381,8 +2395,11 @@ server.tool('slurm_submit',
       return refuseText(`Submit refused: an earlier attempt with request ${requestId} was sent at ${last.ts} but its answer never arrived, and no active job carries that id. It may have run and finished, or never reached the cluster. Check with slurm_status / sacct for a job named "${args.job_name}", then submit again with a NEW request_id, or pass force_new=true if you are sure it did not run.`);
     }
   }
+  // A per-call account or QOS changes WHO PAYS and WHAT PRIORITY: an agent may use only the ones the operator named.
+  if ((AGENT_MODE || lim) && args.account != null && !(lim?.accounts ?? SLURM_ACCOUNTS.filter(Boolean)).includes(args.account)) return refuseText(`Submit refused: account "${args.account}" is not allowed. Allowed: ${(lim?.accounts ?? SLURM_ACCOUNTS.filter(Boolean)).join(', ') || '(none configured: set "accounts" in HPC_LIMITS or SLURM_ACCOUNT)'}.`);
+  if ((AGENT_MODE || lim) && args.qos != null && !(lim?.qos ?? []).includes(args.qos)) return refuseText(`Submit refused: qos "${args.qos}" is not allowed. Allowed: ${(lim?.qos ?? []).join(', ') || '(none configured: set "qos" in HPC_LIMITS)'}.`);
   if (lim) {
-    const violations = checkRequest(lim, { partition: args.partition, timeSec, memMB: memToMB(args.mem), cpus: args.cpus_per_task, gpus: args.gpus, arrayTasks: args.array ? arrayTaskCount(args.array) : 1 }, needsActive ? (rows ? usageOf(rows) : null) : null);
+    const violations = checkRequest(lim, { partition: args.partition, timeSec, memMB: memToMB(args.mem), cpus: args.cpus_per_task, gpus: args.gpus, arrayTasks: args.array ? arrayTaskCount(args.array) : 1, account: args.account ?? null, qos: args.qos ?? null, nodes: args.nodes ?? null, ntasks: args.ntasks ?? null }, needsActive ? (rows ? usageOf(rows) : null) : null);
     if (violations.length) return refuseText(`Submit refused by the configured limits (HPC_LIMITS):\n${violations.map((v) => ` - ${v}`).join('\n')}\nNothing was submitted.`);
   }
 
@@ -2450,7 +2467,8 @@ server.tool('slurm_submit',
   const outputPattern = `${outputDir}/${args.array ? 'slurm_%A_%a.out' : 'slurm_%j.out'}`;
   const lines = [
     '#!/bin/bash',
-    ...(SLURM_ACCOUNT ? [`#SBATCH --account=${SLURM_ACCOUNT}`] : []),
+    ...((args.account ?? SLURM_ACCOUNT) ? [`#SBATCH --account=${args.account ?? SLURM_ACCOUNT}`] : []),
+    ...(args.qos ? [`#SBATCH --qos=${args.qos}`] : []),
     `#SBATCH --partition=${args.partition}`,
     `#SBATCH --job-name=${args.job_name}`,
     `#SBATCH --time=${args.time}`,
@@ -2459,7 +2477,10 @@ server.tool('slurm_submit',
     `#SBATCH --output=${outputPattern}`,
     `#SBATCH --comment=${commentFor(TAG, requestId)}`,
   ];
-  if (args.gpus != null && args.gpus > 0) lines.push(`#SBATCH --gres=gpu:${args.gpus}`);
+  if (args.gpus != null && args.gpus > 0) lines.push(`#SBATCH --gres=gpu:${args.gpu_type ? `${args.gpu_type}:` : ''}${args.gpus}`);
+  if (args.nodes) lines.push(`#SBATCH --nodes=${args.nodes}`);
+  if (args.ntasks) lines.push(`#SBATCH --ntasks=${args.ntasks}`);
+  if (args.constraint) lines.push(`#SBATCH --constraint=${args.constraint}`);
   if (args.cpus_per_task) lines.push(`#SBATCH --cpus-per-task=${args.cpus_per_task}`);
   if (args.array) lines.push(`#SBATCH --array=${args.array}`);
   if (args.dependency) lines.push(`#SBATCH --dependency=${args.dependency}`);
@@ -2740,6 +2761,16 @@ server.tool('cluster_snapshot', 'One-call state of your work on the cluster: run
   return { content: [{ type: 'text', text }], ...(text.startsWith('=== state snapshot unavailable') || text.includes('Running: unknown') ? { isError: true } : {}) };
 });
 
+async function jobResultText(jid) {
+  const pattern = lookupOutputPattern(jid);
+  const logPath = pattern ? expandLogPattern(pattern, jid) : null;
+  const rec = ledger.all().filter((r) => r.host === SSH_HOST && String(r.jobId) === baseJobId(jid)).pop();
+  const exitPath = rec?.outputDir ? exitRecordPath(rec.outputDir, jid) : null;
+  const out = await sshExec(buildResultCommand({ jobId: jid, logPath, exitPath }), 20000);
+  const r = diagnose(parseResult(out), { jobId: jid, logExpected: !!logPath, exitExpected: !!rec });
+  return r.text + (logPath ? '' : `\nLog path unknown for this job: use slurm_logs ${jid}.`);
+}
+
 server.tool('job_result', 'Verdict for a finished job in one call: exit code and reason (TIMEOUT, OUT_OF_MEMORY, killed by a signal, node failure), runtime and memory used vs requested, the exit record the job wrote, and the last log lines, with ⚠ flags for jobs that "completed" but probably did nothing (finished in seconds, empty log, an error in the log tail). Read-only. Call it when a job finishes, before trusting its output.', {
   job_id: z.string().describe('Job ID "12345", or one array task "12345_3"'),
 }, async (args) => {
@@ -2747,15 +2778,56 @@ server.tool('job_result', 'Verdict for a finished job in one call: exit code and
     const jid = validateJobId(args.job_id);
     if (!/^\d+(?:_\d+)?$/.test(jid)) return refuseText('job_result takes a plain job id or one array task ("12345_3")');
     { const _r = await agentOwnershipRefusal('job_result', jid); if (_r) return _r; }
-    const pattern = lookupOutputPattern(jid);
-    const logPath = pattern ? expandLogPattern(pattern, jid) : null;
-    const rec = ledger.all().filter((r) => r.host === SSH_HOST && String(r.jobId) === baseJobId(jid)).pop();
-    const exitPath = rec?.outputDir ? exitRecordPath(rec.outputDir, jid) : null;
-    const out = await sshExec(buildResultCommand({ jobId: jid, logPath, exitPath }), 20000);
-    const r = diagnose(parseResult(out), { jobId: jid, logExpected: !!logPath, exitExpected: !!rec });
-    return { content: [{ type: 'text', text: r.text + (logPath ? '' : `\nLog path unknown for this job: use slurm_logs ${jid}.`) }] };
+    return { content: [{ type: 'text', text: await jobResultText(jid) }] };
   } catch (e) {
     return refuseText(`job_result failed: ${briefSshError(e)}`);
+  }
+});
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+const WAIT_MAX_S = 600;
+
+server.tool('job_wait', `Block until a job has finished, then return its verdict (same text as job_result). One call replaces a polling loop. For an array, waits for EVERY task and returns the ok/failed tally. If the job is still running after timeout_s (default 120, max ${WAIT_MAX_S}), it returns the current state and the job keeps running: call job_wait again. Read-only.`, {
+  job_id: z.string().describe('Job ID "12345" (a whole array too), or one array task "12345_3"'),
+  timeout_s: z.number().optional().describe(`Longest wait in this call, 1-${WAIT_MAX_S} seconds (default 120)`),
+}, async (args) => {
+  try {
+    const jid = validateJobId(args.job_id);
+    if (!/^\d+(?:_\d+)?$/.test(jid)) return refuseText('job_wait takes a plain job id or one array task ("12345_3")');
+    { const _r = await agentOwnershipRefusal('job_wait', jid); if (_r) return _r; }
+    const t = Number(args.timeout_s ?? 120);
+    if (!Number.isFinite(t) || t < 1) return refuseText(`job_wait: timeout_s must be a number from 1 to ${WAIT_MAX_S}`);
+    const deadline = Date.now() + Math.min(t, WAIT_MAX_S) * 1000;
+    const stepMs = Number(process.env.HPC_WAIT_POLL_MS) || 3000; // first poll interval; grows to 10x
+    let delay = stepMs; let errors = 0; let unseen = 0; let sum = null; let lastErr = null;
+    for (;;) {
+      try {
+        const out = await sshExec(`sacct -j ${jid} --format=JobID%-20,State -P -n`, 15000, { maxBuffer: SACCT_MAX_BUFFER });
+        errors = 0; lastErr = null;
+        const units = [...aggregateSacctRows(out).values()][0];
+        if (units && units.size) { unseen = 0; sum = summarizeJobRows(units); } else { sum = null; unseen++; }
+      } catch (e) {
+        lastErr = briefSshError(e);
+        if (++errors >= 3) return refuseText(`job_wait: the cluster could not be queried 3 times in a row (${lastErr}). The job may still be running: check slurm_status ${jid}.`);
+      }
+      if (sum?.allDone) break;
+      // sacct can lag a few seconds behind sbatch; after that, absence is an answer.
+      if (!sum && unseen >= 4 && !lastErr) return refuseText(`job_wait: Slurm accounting does not report job ${jid} (4 polls). It may not exist on ${SSH_HOST}, or this cluster has no accounting: check slurm_status ${jid}.`);
+      if (Date.now() + delay >= deadline) {
+        const st = sum ? (sum.isArray ? `${sum.ok + sum.failed} of ${sum.total} tasks finished${sum.running ? ', some running' : ''}` : baseState(sum.states[0])) : 'not yet reported by accounting';
+        return { content: [{ type: 'text', text: `STILL NOT FINISHED after ${Math.round(Math.min(t, WAIT_MAX_S))} s: job ${jid}: ${st}. The job keeps running. Call job_wait ${jid} again, or slurm_status ${jid}.` }] };
+      }
+      await sleepMs(delay);
+      delay = Math.min(delay * 1.5, stepMs * 10);
+    }
+    if (sum.isArray) {
+      const kinds = [...sum.failedKinds].map(([k, n]) => `${k}×${n}`).join(', ');
+      const bad = sum.failed > 0;
+      return { content: [{ type: 'text', text: `=== array ${jid} finished ===\nVerdict: ${sum.ok} ok / ${sum.failed} failed${kinds ? ` (${kinds})` : ''} of ${sum.total} tasks${bad ? `\n⚠ some tasks did not complete: call job_result ${jid}_<task> for each failed task (slurm_status ${jid} lists them).` : `\nEach task still needs a look: job_result ${jid}_<task> checks one for "completed but did nothing".`}` }], ...(bad ? { isError: true } : {}) };
+    }
+    return { content: [{ type: 'text', text: await jobResultText(jid) }] };
+  } catch (e) {
+    return refuseText(`job_wait failed: ${briefSshError(e)}`);
   }
 });
 

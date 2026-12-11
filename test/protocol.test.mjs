@@ -164,10 +164,10 @@ describe('normal scenario', async () => {
       assert.equal(r.isError, true, command); assert.match(r.text, /^BLOCKED:/);
     }
   });
-  test('tools/list returns 28 tools', async () => {
+  test('tools/list returns 29 tools', async () => {
     const r = await s.rpc('tools/list', {});
-    assert.equal(r.result.tools.length, 28);
-    for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'job_result', 'guide']) {
+    assert.equal(r.result.tools.length, 29);
+    for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'job_result', 'job_wait', 'guide']) {
       assert.ok(r.result.tools.some(t => t.name === n), n);
     }
   });
@@ -1867,6 +1867,94 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     try { assert.match((await t.call('job_result', { job_id: '541806' })).text, /Verdict: TIMED OUT at the 01:00:00[\s\S]*⚠ killed by the time limit/); } finally { await t.stop(); }
     const f = await startServer({ env: mkEnv({ FAKE_RESULT: '###sacct\\n541806|COMPLETED|0:0|00:00:02|01:00:00|4G||n9|1\\n###scontrol\\nx\\n' }) });
     try { assert.match((await f.call('job_result', { job_id: '541806' })).text, /⚠ finished in 2 s: too fast/); } finally { await f.stop(); }
+  });
+
+  test('submit options render as #SBATCH lines; bad values are refused before any sbatch', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      const ok = await s.call('slurm_submit', { script: 'echo hi', job_name: 'opts', account: 'other-acct', qos: 'high', nodes: 2, ntasks: 8, constraint: 'a100|v100', gpus: 2, gpu_type: 'a100', cpus_per_task: 4 });
+      assert.equal(ok.isError, false, ok.text);
+      const c = submitCmd(s);
+      for (const l of ['#SBATCH --account=other-acct', '#SBATCH --qos=high', '#SBATCH --gres=gpu:a100:2', '#SBATCH --nodes=2', '#SBATCH --ntasks=8', '#SBATCH --constraint=a100|v100']) assert.ok(c.includes(`\n${l}\n`), l);
+      assert.ok(!c.includes('--account=acct'), 'the per-call account replaces the default');
+      const before = execs(s).filter(e => /\| sbatch/.test(e.cmd)).length;
+      for (const bad of [{ constraint: 'a100; rm -rf x' }, { constraint: 'a b' }, { account: '-x' }, { qos: 'a b' }, { nodes: 0 }, { ntasks: 1.5 }, { gpu_type: 'a100' }, { gpus: 1, gpu_type: 'a;b' }]) {
+        const r = await s.call('slurm_submit', { script: 'echo hi', job_name: 'bad', gpus: 0, ...bad });
+        assert.equal(r.isError, true, JSON.stringify(bad));
+      }
+      assert.equal(execs(s).filter(e => /\| sbatch/.test(e.cmd)).length, before, 'nothing reached sbatch');
+    } finally { await s.stop(); }
+  });
+
+  test('a per-call account or qos is refused under limits or agent mode unless the operator listed it', async () => {
+    const lim = (extra) => JSON.stringify({ '*': { partitions: ['batch'], max_time: '24:00:00', max_mem: '64G', max_cpus: 16, max_gpus: 1, ...extra } });
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: lim({ accounts: ['proj-a'], qos: ['normal'] }) }) });
+    try {
+      const base = { script: 'echo hi', partition: 'batch', gpus: 0 };
+      assert.match((await s.call('slurm_submit', { ...base, account: 'proj-b' })).text, /account "proj-b" is not allowed/);
+      assert.match((await s.call('slurm_submit', { ...base, qos: 'high' })).text, /qos "high" is not allowed/);
+      assert.equal((await s.call('slurm_submit', { ...base, account: 'proj-a', qos: 'normal', job_name: 'okacc' })).isError, false);
+      assert.match(submitCmd(s), /#SBATCH --account=proj-a\n#SBATCH --qos=normal/);
+    } finally { await s.stop(); }
+    const a = agentEnv();
+    const t = await startServer({ env: { ...a.env, HPC_LIMITS: lim({}) } });
+    try {
+      await t.call('workdir_set', { path: ROOT_R });
+      const base = { script: 'echo hi', partition: 'batch', gpus: 0 };
+      assert.match((await t.call('slurm_submit', { ...base, account: 'proj-b' })).text, /account "proj-b" is not allowed/);
+      assert.match((await t.call('slurm_submit', { ...base, qos: 'high' })).text, /qos "high" is not allowed/);
+      assert.equal((await t.call('slurm_submit', { ...base, account: 'acct', job_name: 'defacc' })).isError, false, 'the configured SLURM_ACCOUNT stays allowed');
+    } finally { await t.stop(); }
+  });
+
+  test('caps count nodes and ntasks: --mem and GPUs are per node, CPUs are ntasks x cpus', async () => {
+    const lim = JSON.stringify({ '*': { partitions: ['batch'], max_time: '24:00:00', max_mem: '64G', max_cpus: 16, max_gpus: 2, max_nodes: 2 } });
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: lim }) });
+    try {
+      const base = { script: 'echo hi', partition: 'batch', gpus: 0 };
+      assert.match((await s.call('slurm_submit', { ...base, nodes: 3 })).text, /3 node\(s\) is over the cap 2/);
+      assert.match((await s.call('slurm_submit', { ...base, mem: '40G', nodes: 2 })).text, /memory 40960 MB x 2 node\(s\) is over the cap 65536 MB/);
+      assert.match((await s.call('slurm_submit', { ...base, gpus: 2, nodes: 2 })).text, /4 GPU\(s\) per job \(2 per node x 2 node\(s\)\) is over the cap 2/);
+      assert.match((await s.call('slurm_submit', { ...base, ntasks: 8, cpus_per_task: 4 })).text, /32 CPUs per task is over the cap 16 \(8 tasks x 4\)/);
+      assert.match((await s.call('slurm_submit', { ...base, ntasks: 3 })).text, /3 node\(s\) is over the cap 2 \(nodes not given/);
+      assert.equal((await s.call('slurm_submit', { ...base, ntasks: 8, nodes: 1, mem: '8G', job_name: 'okmpi' })).isError, false);
+    } finally { await s.stop(); }
+  });
+
+  test('job_wait: returns the verdict of a finished job; a running job ends the wait with its state; an array gives the tally', async () => {
+    const gate = join(mkdtempSync(join(tmpdir(), 'wait-gate-')), 'go');
+    const s = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '100', FAKE_RUNNING_UNTIL: gate }) });
+    try {
+      await s.call('workdir_set', { path: ROOT_R });
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'w1' });
+      const t0 = Date.now();
+      const run = await s.call('job_wait', { job_id: '541806', timeout_s: 1 });
+      assert.match(run.text, /STILL NOT FINISHED after 1 s: job 541806: RUNNING[\s\S]*job_wait 541806 again/);
+      assert.ok(Date.now() - t0 < 3000, 'the wait ends at its timeout');
+      setTimeout(() => writeFileSync(gate, 'x'), 300);
+      const done = await s.call('job_wait', { job_id: '541806', timeout_s: 10 });
+      assert.equal(done.isError, false, done.text);
+      assert.match(done.text, /=== job 541806 result ===\nVerdict: COMPLETED/);
+      assert.equal((await s.call('job_wait', { job_id: '12;rm' })).isError, true);
+      assert.equal((await s.call('job_wait', { job_id: '541806', timeout_s: 0 })).isError, true);
+    } finally { await s.stop(); }
+    const a = await startServer({ scenario: 'array', env: mkEnv({ HPC_WAIT_POLL_MS: '100' }) });
+    try {
+      const r = await a.call('job_wait', { job_id: '541822', timeout_s: 10 });
+      assert.match(r.text, /=== array 541822 finished ===\nVerdict: 2 ok \/ 0 failed of 2 tasks/);
+    } finally { await a.stop(); }
+    const m = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '50', FAKE_SACCT_MISSING: '999' }) });
+    try { assert.match((await m.call('job_wait', { job_id: '999', timeout_s: 10 })).text, /Slurm accounting does not report job 999/); } finally { await m.stop(); }
+  });
+
+  test('job_wait in agent mode refuses a job this tool did not submit', async () => {
+    const a = agentEnv();
+    const s = await startServer({ env: { ...a.env, FAKE_ACTIVE_JOBS: '777|RUNNING|' } });
+    try {
+      const r = await s.call('job_wait', { job_id: '777', timeout_s: 1 });
+      assert.equal(r.isError, true); assert.match(r.text, /job_wait refused: job 777 was not submitted through this tool/);
+      assert.equal(execs(s).some(e => /^sacct -j 777\b/.test(e.cmd)), false, 'the foreign job was not even polled');
+    } finally { await s.stop(); }
   });
 
   test('cluster_snapshot is reused for a short TTL (one scheduler query), and HPC_SNAPSHOT_TTL_MS=0 turns the cache off', async () => {
