@@ -12,6 +12,9 @@ All notable changes to this project are documented here. The format follows
 - The default tool list is lean (19): the tmux login tools, `template_*`, `resource_report` and `slurm_watches` are listed only with `HPC_TOOLS=full`.
 - Every tool declares MCP hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`); a test requires them for each listed tool.
 
+### Fixed (fork: first real submit on Oscar)
+- A finished job's verdict could show only the scheduler prolog of its log (the file system had not delivered the rest). `job_result` and `job_wait` now re-read a short log that lacks the tool's own first line, up to twice (`HPC_LOG_RETRY_MS`), and say so if it stays partial. See `bench/results/live-submit-oscar-2026-12-11.md`.
+
 ### Fixed (fork: review round 5, design and bugs)
 - `job_wait` on one array task removed the watch of the whole array: only a whole job or array ends its watch now.
 - `job_wait` reported "unknown job" for a job this tool had submitted when accounting lagged: a ledgered job is never declared unknown. A `timeout_s` outside 1-600 is refused (it used to be clamped without a word).

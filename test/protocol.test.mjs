@@ -2137,6 +2137,32 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     } finally { await s.stop(); }
   });
 
+  test('live finding: a finished job whose log shows only the scheduler prolog is re-read; if it stays partial the verdict says so; a job we did not submit is not re-read', async () => {
+    const reads = (s) => execs(s).filter(e => /^echo '###sacct'/.test(e.cmd)).length;
+    const a = await startServer({ env: mkEnv({ FAKE_RESULT_LOG_LAG: '1', HPC_LOG_RETRY_MS: '50' }) });
+    try {
+      await a.call('workdir_set', { path: ROOT_R });
+      await a.call('slurm_submit', { script: 'echo hi', job_name: 'lag1' });
+      const r = await a.call('job_result', { job_id: '541806' });
+      assert.match(r.text, /Log \(last lines\):[\s\S]*step 1/); assert.doesNotMatch(r.text, /log may be incomplete/);
+      assert.equal(reads(a), 2, 'one re-read settled it');
+    } finally { await a.stop(); }
+    const b = await startServer({ env: mkEnv({ FAKE_RESULT_LOG_LAG: '99', HPC_LOG_RETRY_MS: '50' }) });
+    try {
+      await b.call('workdir_set', { path: ROOT_R });
+      await b.call('slurm_submit', { script: 'echo hi', job_name: 'lag2' });
+      const r = await b.call('job_result', { job_id: '541806' });
+      assert.match(r.text, /⚠ the log may be incomplete: the first line this tool writes \("slurm-mcp: job="\) is missing/);
+      assert.equal(reads(b), 3, 'two re-reads at most');
+    } finally { await b.stop(); }
+    const c = await startServer({ env: mkEnv({ FAKE_RESULT_LOG_LAG: '99', HPC_LOG_RETRY_MS: '50' }) });
+    try {
+      await c.call('job_result', { job_id: '541806' }); // no ledger record: not ours, its log has no such line to expect
+      assert.equal(reads(c), 1);
+      assert.doesNotMatch((await c.call('job_result', { job_id: '541806' })).text, /log may be incomplete/);
+    } finally { await c.stop(); }
+  });
+
   test('round 5: a failed sbatch shows what sbatch said before anything else', async () => {
     const s = await startServer({ scenario: 'sbatch_fail', env: mkEnv() });
     try {

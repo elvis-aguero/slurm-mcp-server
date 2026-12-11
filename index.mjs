@@ -14,7 +14,7 @@ import { describeLimits, loadLimits, limitsForHost, normalizeLimits, checkReques
 import { Ledger, baseJobId } from './lib/ledger.mjs';
 import { withFileLock as withProcessLock } from './lib/lock.mjs';
 import { RE_TAG, RE_REQUEST_ID, commentFor, parseComment, fingerprint, wrapperLines, envLine, exitRecordPath } from './lib/wrapper.mjs';
-import { buildResultCommand, parseResult, diagnose } from './lib/verdict.mjs';
+import { buildResultCommand, parseResult, diagnose, logLooksIncomplete } from './lib/verdict.mjs';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, renameSync, rmdirSync, rmSync, statSync } from 'fs';
 import { join, dirname } from 'path';
 import { randomBytes } from 'crypto';
@@ -2809,8 +2809,15 @@ async function jobResultText(jid) {
   const logPath = pattern ? expandLogPattern(pattern, jid) : null;
   const rec = ledger.all().filter((r) => r.host === SSH_HOST && String(r.jobId) === baseJobId(jid)).pop();
   const exitPath = rec?.outputDir ? exitRecordPath(rec.outputDir, jid) : null;
-  const out = await sshExec(buildResultCommand({ jobId: jid, logPath, exitPath }), 20000);
-  const r = diagnose(parseResult(out), { jobId: jid, logExpected: !!logPath, exitExpected: !!rec });
+  // A job that just finished can show only the head of its log for a moment (network file system): read again, twice at most.
+  const retryMs = Number(process.env.HPC_LOG_RETRY_MS) || 2000;
+  let parsed;
+  for (let attempt = 0; ; attempt++) {
+    parsed = parseResult(await sshExec(buildResultCommand({ jobId: jid, logPath, exitPath }), 20000));
+    if (attempt < 2 && logLooksIncomplete(parsed, !!rec)) { await sleepMs(retryMs); continue; }
+    break;
+  }
+  const r = diagnose(parsed, { jobId: jid, logExpected: !!logPath, exitExpected: !!rec, logIncomplete: logLooksIncomplete(parsed, !!rec) });
   const text = HPC_HOSTS.length > 1 ? r.text.replace(`=== job ${jid} result ===`, `=== job ${jid} result (on ${SSH_HOST}) ===`) : r.text;
   return text + (logPath ? '' : `\nLog path unknown for this job: use slurm_logs ${jid}.`);
 }
