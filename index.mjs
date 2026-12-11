@@ -1528,12 +1528,13 @@ const agentLocalErr = (p) => (AGENT_MODE ? (confinedLocal(AGENT_LOCAL_ROOT, p).r
 
 /** The user's active jobs in ONE squeue call (arrays expanded): id, state, cpus, gpus, comment. Throws when unreadable. */
 async function activeRows() {
-  const out = await sshExec(`squeue -u ${shq(SSH_USER)} -h -r -o '%i|%T|%C|%b|%k'`, 15000);
+  const out = await sshExec(`squeue -u ${shq(SSH_USER)} -h -r -o '%i|%T|%C|%b|%D|%k'`, 15000);
   const rows = [];
   for (const l of out.split('\n')) {
     const f = l.split('|');
-    if (f.length < 5 || !/^\d/.test(f[0])) continue;
-    rows.push({ id: f[0].trim(), state: f[1].trim(), cpus: Number(f[2]) || 0, gpus: gresGpuCount(f[3]), comment: f.slice(4).join('|').trim() });
+    if (f.length < 6 || !/^\d/.test(f[0])) continue;
+    // squeue %b (gres) is PER NODE: a 4-node job with gpu:2 holds 8 GPUs.
+    rows.push({ id: f[0].trim(), state: f[1].trim(), cpus: Number(f[2]) || 0, gpus: gresGpuCount(f[3]) * (Number(f[4]) || 1), comment: f.slice(5).join('|').trim() });
   }
   return rows;
 }
@@ -2396,7 +2397,7 @@ server.tool('slurm_submit',
     }
   }
   // A per-call account or QOS changes WHO PAYS and WHAT PRIORITY: an agent may use only the ones the operator named.
-  if ((AGENT_MODE || lim) && args.account != null && !(lim?.accounts ?? SLURM_ACCOUNTS.filter(Boolean)).includes(args.account)) return refuseText(`Submit refused: account "${args.account}" is not allowed. Allowed: ${(lim?.accounts ?? SLURM_ACCOUNTS.filter(Boolean)).join(', ') || '(none configured: set "accounts" in HPC_LIMITS or SLURM_ACCOUNT)'}.`);
+  if ((AGENT_MODE || lim) && args.account != null && !(lim?.accounts ?? [SLURM_ACCOUNT].filter(Boolean)).includes(args.account)) return refuseText(`Submit refused: account "${args.account}" is not allowed on ${SSH_HOST}. Allowed: ${(lim?.accounts ?? [SLURM_ACCOUNT].filter(Boolean)).join(', ') || '(none configured: set "accounts" in HPC_LIMITS or SLURM_ACCOUNT)'}.`);
   if ((AGENT_MODE || lim) && args.qos != null && !(lim?.qos ?? []).includes(args.qos)) return refuseText(`Submit refused: qos "${args.qos}" is not allowed. Allowed: ${(lim?.qos ?? []).join(', ') || '(none configured: set "qos" in HPC_LIMITS)'}.`);
   if (lim) {
     const violations = checkRequest(lim, { partition: args.partition, timeSec, memMB: memToMB(args.mem), cpus: args.cpus_per_task, gpus: args.gpus, arrayTasks: args.array ? arrayTaskCount(args.array) : 1, account: args.account ?? null, qos: args.qos ?? null, nodes: args.nodes ?? null, ntasks: args.ntasks ?? null }, needsActive ? (rows ? usageOf(rows) : null) : null);
@@ -2712,6 +2713,8 @@ server.tool('slurm_submit_file', 'Submit an existing .slurm/.sh script file on H
   path: z.string().describe('Absolute path to the .slurm/.sh file on HPC'),
 }, async (args) => {
   try {
+    // The script is not rendered by this tool, so its resources cannot be checked against the caps: refuse rather than bypass them.
+    if (LIMITS) return refuseText('slurm_submit_file is refused while HPC_LIMITS is set: the file\'s resources cannot be checked against the caps. Use slurm_submit.');
     // Basic path validation
     if (!args.path.startsWith('/')) {
       return { content: [{ type: 'text', text: 'Path must be absolute' }], isError: true };
@@ -2787,40 +2790,62 @@ server.tool('job_result', 'Verdict for a finished job in one call: exit code and
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const WAIT_MAX_S = 600;
 
-server.tool('job_wait', `Block until a job has finished, then return its verdict (same text as job_result). One call replaces a polling loop. For an array, waits for EVERY task and returns the ok/failed tally. If the job is still running after timeout_s (default 120, max ${WAIT_MAX_S}), it returns the current state and the job keeps running: call job_wait again. Read-only.`, {
+server.tool('job_wait', `Block until a job has finished, then return its verdict (same text as job_result). One call replaces a polling loop. For an array, waits for EVERY task and returns the ok/failed tally. If the job is still running after timeout_s (default 45, max ${WAIT_MAX_S}), it returns the current state and the job keeps running: call job_wait again. Works on sites without accounting (it asks the queue instead). Read-only.`, {
   job_id: z.string().describe('Job ID "12345" (a whole array too), or one array task "12345_3"'),
-  timeout_s: z.number().optional().describe(`Longest wait in this call, 1-${WAIT_MAX_S} seconds (default 120)`),
+  timeout_s: z.number().optional().describe(`Longest wait in this call, 1-${WAIT_MAX_S} seconds (default 45: many clients cancel a tool call after about 60 s)`),
 }, async (args) => {
   try {
     const jid = validateJobId(args.job_id);
     if (!/^\d+(?:_\d+)?$/.test(jid)) return refuseText('job_wait takes a plain job id or one array task ("12345_3")');
     { const _r = await agentOwnershipRefusal('job_wait', jid); if (_r) return _r; }
-    const t = Number(args.timeout_s ?? 120);
+    const t = Number(args.timeout_s ?? 45);
     if (!Number.isFinite(t) || t < 1) return refuseText(`job_wait: timeout_s must be a number from 1 to ${WAIT_MAX_S}`);
-    const deadline = Date.now() + Math.min(t, WAIT_MAX_S) * 1000;
+    const host = SSH_HOST; // job ids repeat across clusters: every poll and the verdict must go to the cluster this call started on
+    const switched = () => (SSH_HOST !== host ? refuseText(`job_wait stopped: the active cluster changed from ${host} to ${SSH_HOST} during the wait. Job ${jid} is on ${host}: switch back, then call job_wait again.`) : null);
+    const t0 = Date.now();
+    const deadline = t0 + Math.min(t, WAIT_MAX_S) * 1000;
     const stepMs = Number(process.env.HPC_WAIT_POLL_MS) || 3000; // first poll interval; grows to 10x
-    let delay = stepMs; let errors = 0; let unseen = 0; let sum = null; let lastErr = null;
+    const absentMs = Number(process.env.HPC_WAIT_ABSENT_MS) || 20000;
+    let delay = stepMs; let errors = 0; let unseen = 0; let sum = null; let queued = null; let lastErr = null; let noAcct = false;
     for (;;) {
+      { const sw = switched(); if (sw) return sw; }
+      sum = null; queued = null;
       try {
-        const out = await sshExec(`sacct -j ${jid} --format=JobID%-20,State -P -n`, 15000, { maxBuffer: SACCT_MAX_BUFFER });
+        if (!noAcct) {
+          const out = await sshExec(`sacct -j ${jid} -X --format=JobID%-20,State -P -n`, 15000, { maxBuffer: SACCT_MAX_BUFFER });
+          const units = [...aggregateSacctRows(out).values()][0];
+          if (units && units.size) sum = summarizeJobRows(units);
+        }
+        if (!sum) { // accounting lags behind sbatch, or this site has none: the queue answers for a job that is still active
+          try {
+            const q = (await sshExec(`squeue -h -r -j ${jid} -o '%T'`, 15000)).split('\n').map((x) => x.trim()).filter(Boolean);
+            if (q.length) queued = q.find((x) => x === 'RUNNING') || q[0];
+          } catch (e) { if (!/invalid job id/i.test(`${e?.stderr ?? ''}${e?.message ?? ''}`)) throw e; }
+        }
         errors = 0; lastErr = null;
-        const units = [...aggregateSacctRows(out).values()][0];
-        if (units && units.size) { unseen = 0; sum = summarizeJobRows(units); } else { sum = null; unseen++; }
       } catch (e) {
+        const txt = `${e?.stderr ?? ''}${e?.message ?? ''}`;
+        if (!noAcct && SACCT_UNAVAILABLE_RE.test(txt)) { noAcct = true; continue; } // no accounting here: use the queue from now on
         lastErr = briefSshError(e);
-        if (++errors >= 3) return refuseText(`job_wait: the cluster could not be queried 3 times in a row (${lastErr}). The job may still be running: check slurm_status ${jid}.`);
+        if (++errors >= 6) return refuseText(`job_wait: the cluster could not be queried 6 times in a row (${lastErr}). The job may still be running: check slurm_status ${jid}.`);
       }
       if (sum?.allDone) break;
-      // sacct can lag a few seconds behind sbatch; after that, absence is an answer.
-      if (!sum && unseen >= 4 && !lastErr) return refuseText(`job_wait: Slurm accounting does not report job ${jid} (4 polls). It may not exist on ${SSH_HOST}, or this cluster has no accounting: check slurm_status ${jid}.`);
-      if (Date.now() + delay >= deadline) {
-        const st = sum ? (sum.isArray ? `${sum.ok + sum.failed} of ${sum.total} tasks finished${sum.running ? ', some running' : ''}` : baseState(sum.states[0])) : 'not yet reported by accounting';
-        return { content: [{ type: 'text', text: `STILL NOT FINISHED after ${Math.round(Math.min(t, WAIT_MAX_S))} s: job ${jid}: ${st}. The job keeps running. Call job_wait ${jid} again, or slurm_status ${jid}.` }] };
+      if (noAcct && !queued && !lastErr) break; // no accounting, and the queue no longer lists the job: it has ended
+      if (!sum && !queued && !lastErr) {
+        // Not in accounting and not in the queue. Right after sbatch that is lag; after a while it means "unknown job".
+        if (++unseen >= 4 && Date.now() - t0 >= absentMs) return refuseText(`job_wait: neither Slurm accounting nor the queue knows job ${jid} on ${host}. It may not exist on this cluster: check slurm_status ${jid}.`);
+      } else unseen = 0;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const st = sum ? (sum.isArray ? `${sum.ok + sum.failed} of ${sum.total} tasks finished${sum.running ? ', some running' : ''}` : baseState(sum.states[0])) : (queued ? `${queued}${noAcct ? ' (from the queue: this site has no accounting)' : ''}` : 'not yet reported');
+        return { content: [{ type: 'text', text: `STILL NOT FINISHED after ${Math.round((Date.now() - t0) / 1000)} s: job ${jid}: ${st}. The job keeps running. Call job_wait ${jid} again, or slurm_status ${jid}.` }] };
       }
-      await sleepMs(delay);
+      await sleepMs(Math.min(delay, remaining));
       delay = Math.min(delay * 1.5, stepMs * 10);
     }
-    if (sum.isArray) {
+    { const sw = switched(); if (sw) return sw; }
+    try { removeWatch(baseJobId(jid), host); } catch { /* the watch notice would only repeat what this call returns */ }
+    if (sum?.isArray) {
       const kinds = [...sum.failedKinds].map(([k, n]) => `${k}×${n}`).join(', ');
       const bad = sum.failed > 0;
       return { content: [{ type: 'text', text: `=== array ${jid} finished ===\nVerdict: ${sum.ok} ok / ${sum.failed} failed${kinds ? ` (${kinds})` : ''} of ${sum.total} tasks${bad ? `\n⚠ some tasks did not complete: call job_result ${jid}_<task> for each failed task (slurm_status ${jid} lists them).` : `\nEach task still needs a look: job_result ${jid}_<task> checks one for "completed but did nothing".`}` }], ...(bad ? { isError: true } : {}) };

@@ -224,12 +224,12 @@ if (scenario === 'sacct_disabled' && /^sacct\b/.test(cmd)) {
 }
 // ---- guards: active usage, comments, duplicate check, job_result ----
 const ENV_ROWS = (process.env.FAKE_ACTIVE_JOBS || '').split(';').filter(Boolean); // "id|STATE|comment;id|STATE|comment"
-if (/^squeue -u '[^']*' -h -r -o '%i\|%T\|%C\|%b\|%k'$/.test(cmd)) {
+if (/^squeue -u '[^']*' -h -r -o '%i\|%T\|%C\|%b\|%D\|%k'$/.test(cmd)) {
   if (process.env.FAKE_ACTIVE_FAIL === '1' || process.env.FAKE_DUPCHECK_FAIL === '1') out('', 1, 'squeue: error: Socket timed out on send/recv operation');
   const dyn = LOG && existsSync(`${LOG}.jobs`) ? readFileSync(`${LOG}.jobs`, 'utf8').split('\n').filter(Boolean) : [];
-  // FAKE_ACTIVE_JOBS: "id|STATE|comment[|cpus[|gres]]" rows; FAKE_ACTIVE_CPUS: "1,1,4" extra anonymous running jobs
-  const rows = [...ENV_ROWS, ...dyn].map((x) => { const [id, st, c = '', cpus = '1', gres = 'N/A'] = x.split('|'); return `${id}|${st}|${cpus}|${gres}|${c}`; });
-  (process.env.FAKE_ACTIVE_CPUS || '').split(',').filter(Boolean).forEach((c, i) => rows.push(`${9000 + i}|RUNNING|${c}|N/A|`));
+  // FAKE_ACTIVE_JOBS: "id|STATE|comment[|cpus[|gres[|nodes]]]" rows; FAKE_ACTIVE_CPUS: "1,1,4" extra anonymous running jobs
+  const rows = [...ENV_ROWS, ...dyn].map((x) => { const [id, st, c = '', cpus = '1', gres = 'N/A', nodes = '1'] = x.split('|'); return `${id}|${st}|${cpus}|${gres}|${nodes}|${c}`; });
+  (process.env.FAKE_ACTIVE_CPUS || '').split(',').filter(Boolean).forEach((c, i) => rows.push(`${9000 + i}|RUNNING|${c}|N/A|1|`));
   out(rows.join('\n'));
 }
 if (/^# slm-realpath\n/.test(cmd)) {
@@ -275,8 +275,13 @@ if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
     out('', 1, 'sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified');
   }
   out(`Submitted batch job ${JOB_IDS[scenario] || '541806'}`);
-} else if ((r = cmd.match(/^sacct -j ([\d,]+) --format=JobID%-20,State -P -n$/))) {
-  out(sacctPollRows(r[1].split(',')));
+} else if ((r = cmd.match(/^sacct -j ([\d,]+)( -X)? --format=JobID%-20,State -P -n$/))) {
+  out(r[2] ? sacctPollRows(r[1].split(',')).split('\n').filter((l) => !/^[^|]*\./.test(l)).join('\n') : sacctPollRows(r[1].split(',')));
+} else if ((r = cmd.match(/^squeue -h -r -j (\d+) -o '%T'$/))) {
+  // FAKE_SQUEUE_JOBS="id=STATE,id=STATE": jobs the queue still lists; any other id is "Invalid job id" like a finished job
+  const hit = (process.env.FAKE_SQUEUE_JOBS || '').split(',').map((x) => x.split('=')).find((x) => x[0] === r[1]);
+  if (!hit) out('', 1, 'slurm_load_jobs error: Invalid job id specified');
+  out(hit[1]);
 } else if (/^sacct -u \S+ -X /.test(cmd)) {
   // resource history step 1: recent allocations of this user
   const rh = process.env.FAKE_RESOURCE_HISTORY;

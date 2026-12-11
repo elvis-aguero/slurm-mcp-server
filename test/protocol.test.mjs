@@ -1943,8 +1943,94 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       const r = await a.call('job_wait', { job_id: '541822', timeout_s: 10 });
       assert.match(r.text, /=== array 541822 finished ===\nVerdict: 2 ok \/ 0 failed of 2 tasks/);
     } finally { await a.stop(); }
-    const m = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '50', FAKE_SACCT_MISSING: '999' }) });
-    try { assert.match((await m.call('job_wait', { job_id: '999', timeout_s: 10 })).text, /Slurm accounting does not report job 999/); } finally { await m.stop(); }
+    const m = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '50', HPC_WAIT_ABSENT_MS: '200', FAKE_SACCT_MISSING: '999' }) });
+    try { assert.match((await m.call('job_wait', { job_id: '999', timeout_s: 10 })).text, /neither Slurm accounting nor the queue knows job 999/); } finally { await m.stop(); }
+  });
+
+  test('round 4: nodes alone counts as that many tasks for the CPU caps (nodes=8 x 8 CPUs is 64)', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: JSON.stringify({ '*': { partitions: ['batch'], max_time: '24:00:00', max_mem: '640G', max_cpus: 16, max_active_cpus: 32 } }) }) });
+    try {
+      const r = await s.call('slurm_submit', { script: 'echo hi', partition: 'batch', gpus: 0, nodes: 8, cpus_per_task: 8 });
+      assert.equal(r.isError, true); assert.match(r.text, /64 CPUs per task is over the cap 16 \(8 tasks x 8\)/);
+      assert.equal(execs(s).some(e => /\| sbatch/.test(e.cmd)), false);
+    } finally { await s.stop(); }
+  });
+
+  test('round 4: the default account allow-list is the CURRENT host\'s account, not every cluster\'s', async () => {
+    const a = agentEnv();
+    const s = await startServer({ env: { ...a.env, HPC_HOST: 'fake,other', SLURM_ACCOUNT: 'acc-fake,acc-other', HPC_LIMITS: JSON.stringify({ '*': { partitions: ['batch'], max_time: '24:00:00' } }) } });
+    try {
+      await s.call('workdir_set', { path: ROOT_R });
+      const base = { script: 'echo hi', partition: 'batch', gpus: 0 };
+      assert.match((await s.call('slurm_submit', { ...base, account: 'acc-other' })).text, /account "acc-other" is not allowed on fake/);
+      assert.equal((await s.call('slurm_submit', { ...base, account: 'acc-fake', job_name: 'mine' })).isError, false);
+    } finally { await s.stop(); }
+  });
+
+  test('round 4: job_wait stays on the cluster it started on; a cluster_switch ends the wait with a message', async () => {
+    const gate = join(mkdtempSync(join(tmpdir(), 'wait-gate-')), 'go');
+    const s = await startServer({ env: mkEnv({ HPC_HOST: 'fake,other', HPC_WAIT_POLL_MS: '100', FAKE_RUNNING_UNTIL: gate }) });
+    try {
+      await s.call('workdir_set', { path: ROOT_R });
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'sw' });
+      const wp = s.call('job_wait', { job_id: '541806', timeout_s: 20 });
+      await new Promise(r => setTimeout(r, 400));
+      await s.call('cluster_switch', { host: 'other' });
+      const w = await wp;
+      assert.equal(w.isError, true); assert.match(w.text, /the active cluster changed from fake to other[\s\S]*switch back/);
+      const hosts = s.logEntries().filter(e => e.kind === 'exec' && /^sacct -j 541806/.test(e.cmd)).map(e => e.argv[e.argv.length - 2]);
+      assert.ok(hosts.length >= 1 && hosts.every(h => h === 'fake'), `polls went to ${hosts}`);
+    } finally { await s.stop(); }
+  });
+
+  test('round 4: job_wait on a site without sacct asks the queue; the end of the job is the job leaving the queue', async () => {
+    const gate = join(mkdtempSync(join(tmpdir(), 'wait-gate-')), 'go');
+    const s = await startServer({ scenario: 'sacct_disabled', env: mkEnv({ HPC_WAIT_POLL_MS: '100', FAKE_SQUEUE_JOBS: '541806=RUNNING' }) });
+    try {
+      const r = await s.call('job_wait', { job_id: '541806', timeout_s: 1 });
+      assert.match(r.text, /STILL NOT FINISHED after [01] s: job 541806: RUNNING \(from the queue: this site has no accounting\)/);
+      const f = await s.call('job_wait', { job_id: '7777', timeout_s: 5 }); // not in the queue: it ended
+      assert.match(f.text, /=== job 7777 result ===/);
+    } finally { await s.stop(); }
+  });
+
+  test('round 4: a job the queue lists but accounting does not yet report is waited for, not declared missing', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '50', HPC_WAIT_ABSENT_MS: '100', FAKE_SACCT_MISSING: '541806', FAKE_SQUEUE_JOBS: '541806=PENDING' }) });
+    try {
+      const r = await s.call('job_wait', { job_id: '541806', timeout_s: 1 });
+      assert.match(r.text, /STILL NOT FINISHED after [01] s: job 541806: not yet reported|STILL NOT FINISHED after [01] s: job 541806: PENDING/);
+      assert.notEqual(r.isError, true);
+    } finally { await s.stop(); }
+  });
+
+  test('round 4: job_wait ends at its deadline and reports the real elapsed time; a finished job consumes its watch', async () => {
+    const gate = join(mkdtempSync(join(tmpdir(), 'wait-gate-')), 'go');
+    const s = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '700', FAKE_RUNNING_UNTIL: gate }) });
+    try {
+      await s.call('workdir_set', { path: ROOT_R });
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'el' });
+      assert.match((await s.call('slurm_watches', {})).text, /541806/, 'a watch exists after submit');
+      const t0 = Date.now();
+      const r = await s.call('job_wait', { job_id: '541806', timeout_s: 3 });
+      const el = (Date.now() - t0) / 1000;
+      assert.ok(el >= 2.8 && el < 4.5, `elapsed ${el}`);
+      assert.match(r.text, /STILL NOT FINISHED after 3 s/);
+      writeFileSync(gate, 'x');
+      assert.match((await s.call('job_wait', { job_id: '541806', timeout_s: 10 })).text, /Verdict: COMPLETED/);
+      assert.match((await s.call('slurm_watches', {})).text, /\(no watches for this window\)/, 'the watch was consumed');
+    } finally { await s.stop(); }
+  });
+
+  test('round 4: active GPUs count per node x nodes and every typed entry of a mixed gres; slurm_submit_file is refused while caps are set', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_gpus":2,"max_active_gpus":10}}', FAKE_ACTIVE_JOBS: '700|RUNNING||4|gres/gpu:2|4;701|RUNNING||2|gpu:a100:1,gpu:v100:2|1' }) });
+    try {
+      // 8 (4 nodes x 2) + 3 (mixed) = 11 active: even one new GPU is over 10
+      const r = await s.call('slurm_submit', { script: 'echo hi', partition: 'batch', gpus: 1, time: '01:00:00' });
+      assert.match(r.text, /11 active GPU\(s\) \+ 1 new/);
+      const f = await s.call('slurm_submit_file', { path: '/home/u/big.sh' });
+      assert.equal(f.isError, true); assert.match(f.text, /slurm_submit_file is refused while HPC_LIMITS is set/);
+      assert.equal(execs(s).some(e => /^sbatch '/.test(e.cmd)), false);
+    } finally { await s.stop(); }
   });
 
   test('job_wait in agent mode refuses a job this tool did not submit', async () => {
@@ -2092,7 +2178,7 @@ describe('review findings (adversarial review of the guards)', () => {
     const s = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_active_jobs":50}}' }) });
     try {
       await s.call('slurm_submit', { script: 'echo hi', job_name: 'one', request_id: 'cnt1' });
-      const active = () => execs(s).filter(e => /^squeue -u .* -o '%i\|%T\|%C\|%b\|%k'$/.test(e.cmd)).length;
+      const active = () => execs(s).filter(e => /^squeue -u .* -o '%i\|%T\|%C\|%b\|%D\|%k'$/.test(e.cmd)).length;
       assert.equal(active(), 1);
       const before = execs(s).length;
       await s.call('slurm_submit', { script: 'echo hi', job_name: 'one', request_id: 'cnt1' });

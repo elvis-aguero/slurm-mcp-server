@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Fixed (fork: adversarial review round 4, on a verified copy)
+- CPU caps ignored `nodes` without `ntasks` (`nodes=8` with 8 CPUs each passed a 16-CPU cap): Slurm starts one task per node, so it counts as 64. The active-usage count of GPUs now multiplies a running job's per-node gres by its node count and sums every entry of a mixed gres.
+- The default account allow-list held the accounts of every configured cluster: it is now only the active cluster's `SLURM_ACCOUNT`.
+- `slurm_submit_file` bypassed `HPC_LIMITS`: it is refused while caps are set.
+- `job_wait`: pinned to the cluster it started on (a `cluster_switch` used to send later polls, and the verdict, to the other cluster); falls back to the queue on sites without `sacct` and for jobs accounting has not reported yet; tolerates 6 failed queries; sleeps no longer than the time left and reports the real elapsed time; default timeout 45 s; uses `sacct -X`; removes the job's watch on return.
+
 ### Added (fork)
 - `job_wait`: blocks until a job (or every task of an array) has finished, then returns the `job_result` verdict or the array tally. A timeout returns the state and leaves the job running.
 - `slurm_submit` options: `account` (per job), `qos`, `nodes`, `ntasks`, `constraint`, `gpu_type`. Caps follow them: `--mem` and GPUs count per node x nodes, CPUs count `ntasks` x `cpus_per_task`, new keys `max_nodes`, `accounts`, `qos`. Under caps or agent mode, a per-call account or QOS outside the operator's lists is refused (it decides who pays).
