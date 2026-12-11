@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Changed (fork: agent-first)
+- `nodes` defaults to 1 and `#SBATCH --nodes` is always written: `mem`, `gpus` and CPUs mean "per job" unless more nodes are asked for. `ntasks` without `nodes` is no longer counted as one node per task.
+- New `job_run`: submit and wait in one call (everyday parameters only).
+- The default tool list is lean (20): the tmux login tools, `template_*`, `resource_report` and `slurm_watches` are listed only with `HPC_TOOLS=full`.
+- Every tool declares MCP hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`); a test requires them for each listed tool.
+
 ### Fixed (fork: adversarial review round 4, on a verified copy)
 - CPU caps ignored `nodes` without `ntasks` (`nodes=8` with 8 CPUs each passed a 16-CPU cap): Slurm starts one task per node, so it counts as 64. The active-usage count of GPUs now multiplies a running job's per-node gres by its node count and sums every entry of a mixed gres.
 - The default account allow-list held the accounts of every configured cluster: it is now only the active cluster's `SLURM_ACCOUNT`.

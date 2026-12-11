@@ -101,8 +101,8 @@ Submit a SLURM batch job with automatic resource checking.
 | preamble | boolean | ❌ | true | Inject `HPC_PREAMBLE` (primary cluster only). A template's string `preamble` is injected regardless, after `HPC_PREAMBLE` and before `cd` |
 | account | string | ❌ | `SLURM_ACCOUNT` | Account to charge for this job (`--account`). For clusters with several allocations (ACCESS). Under `HPC_LIMITS` or agent mode it must be in the `accounts` list, or equal to the `SLURM_ACCOUNT` of the active cluster |
 | qos | string | ❌ | — | `--qos`. Under `HPC_LIMITS` or agent mode it must be in the `qos` list; with no list, it is refused |
-| nodes | number | ❌ | — | `--nodes`. `--mem` and the GPUs are per node, and the caps multiply by it |
-| ntasks | number | ❌ | — | `--ntasks` (MPI-style). CPUs for the caps = max(`ntasks`, `nodes`, 1) x `cpus_per_task` (Slurm starts at least one task per node). With `ntasks` and no `nodes`, caps assume one node per task: pass `nodes` to say otherwise |
+| nodes | number | ❌ | 1 | `--nodes`, always written. The whole job runs on one node unless you ask for more, so `mem`, `gpus` and CPUs mean "per job" by default. With `nodes` > 1, `--mem` and the GPUs are per node, and the caps multiply by it |
+| ntasks | number | ❌ | — | `--ntasks` (MPI-style), on one node unless `nodes` is set. CPUs for the caps = max(`ntasks`, `nodes`, 1) x `cpus_per_task` (Slurm starts at least one task per node) |
 | constraint | string | ❌ | — | `--constraint`, e.g. `a100` or `skylake\|cascade`. Allowed characters: letters, digits, `_ . - : & \| ( ) [ ] *` |
 | gpu_type | string | ❌ | — | GPU model: `gpus: 2, gpu_type: "a100"` writes `--gres=gpu:a100:2`. Needs `gpus` >= 1. Names are site-specific (`sinfo -o %G`) |
 
@@ -192,6 +192,11 @@ The warnings are the point: a pool at 90% or more of its CPU limit (new jobs wil
 Site commands: set `HPC_SNAPSHOT_HOOKS` (separator `;;`, e.g. `myquota;;myaccount`) to run extra commands inside the same remote call. Their output is shown verbatim. Each runs in its own `bash -c`, so a malformed hook breaks only its own output. They come from the operator's environment, never from the agent.
 
 **Parameters:** None
+
+---
+
+### job_run
+Submit a job and wait for it in one call. Same checks as `slurm_submit` (caps, retry safety, the duplicate check). It returns `Submitted: job N.` followed by the `job_wait` result: the verdict and last log lines of a finished job, or `STILL NOT FINISHED` with the state when `timeout_s` ends first. The job is unaffected then: call `job_wait N`. A repeated `request_id` waits on the existing job (`Already submitted (same request_id)`) and never submits a second one. Everyday parameters only: `script`, `job_name`, `partition`, `gpus`, `gpu_type`, `mem`, `time`, `cpus_per_task`, `account`, `request_id`, `output_dir`, `timeout_s` (default 45, max 600). For arrays, dependencies, `qos`, `nodes` or templates use `slurm_submit`, then `job_wait`.
 
 ---
 

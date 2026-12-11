@@ -33,7 +33,7 @@ async function startServer({ scenario = 'normal', env = {}, home } = {}) {
     ...process.env,
     PATH: `${FAKE_BIN}${delimiter}${process.env.PATH}`,
     HOME: home, HPC_HOST: 'fake', HPC_USER: 'u', SLURM_ACCOUNT: 'acct',
-    HPC_PREAMBLE: 'module load x', HPC_GUIDE_EXTRA: guideExtra,
+    HPC_PREAMBLE: 'module load x', HPC_GUIDE_EXTRA: guideExtra, HPC_TOOLS: 'full',
     FAKE_SCENARIO: scenario, FAKE_LOG: log, SLURM_MCP_POLL_MS: '250',
   };
   for (const k of ['NOTIFY_WEBHOOK', 'HPC_RESOURCE_LOG', 'SLURM_MCP_NO_START', 'SLURM_DEFAULT_PARTITION', 'SLURM_DEFAULT_GPUS']) delete childEnv[k];
@@ -164,9 +164,9 @@ describe('normal scenario', async () => {
       assert.equal(r.isError, true, command); assert.match(r.text, /^BLOCKED:/);
     }
   });
-  test('tools/list returns 29 tools', async () => {
+  test('tools/list returns 30 tools (HPC_TOOLS=full)', async () => {
     const r = await s.rpc('tools/list', {});
-    assert.equal(r.result.tools.length, 29);
+    assert.equal(r.result.tools.length, 30);
     for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'job_result', 'job_wait', 'guide']) {
       assert.ok(r.result.tools.some(t => t.name === n), n);
     }
@@ -1916,7 +1916,7 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       assert.match((await s.call('slurm_submit', { ...base, mem: '40G', nodes: 2 })).text, /memory 40960 MB x 2 node\(s\) is over the cap 65536 MB/);
       assert.match((await s.call('slurm_submit', { ...base, gpus: 2, nodes: 2 })).text, /4 GPU\(s\) per job \(2 per node x 2 node\(s\)\) is over the cap 2/);
       assert.match((await s.call('slurm_submit', { ...base, ntasks: 8, cpus_per_task: 4 })).text, /32 CPUs per task is over the cap 16 \(8 tasks x 4\)/);
-      assert.match((await s.call('slurm_submit', { ...base, ntasks: 3 })).text, /3 node\(s\) is over the cap 2 \(nodes not given/);
+      assert.equal((await s.call('slurm_submit', { ...base, ntasks: 3, job_name: 'one-node' })).isError, false, 'ntasks alone is one node: 3 CPUs on 1 node is within every cap');
       assert.equal((await s.call('slurm_submit', { ...base, ntasks: 8, nodes: 1, mem: '8G', job_name: 'okmpi' })).isError, false);
     } finally { await s.stop(); }
   });
@@ -2031,6 +2031,60 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       assert.equal(f.isError, true); assert.match(f.text, /slurm_submit_file is refused while HPC_LIMITS is set/);
       assert.equal(execs(s).some(e => /^sbatch '/.test(e.cmd)), false);
     } finally { await s.stop(); }
+  });
+
+  test('agent-first: nodes defaults to 1 and is written into the script', async () => {
+    const s = await startServer({ env: mkEnv() });
+    try {
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'n1' });
+      assert.ok(submitCmd(s).includes('\n#SBATCH --nodes=1\n'));
+      await s.call('slurm_submit', { script: 'echo hi', job_name: 'n3', nodes: 3 });
+      assert.ok(execs(s).map(e => e.cmd).filter(c => /\| sbatch/.test(c)).at(-1).includes('\n#SBATCH --nodes=3\n'));
+    } finally { await s.stop(); }
+  });
+
+  test('agent-first: the default tool list is lean, HPC_TOOLS=full lists all; every listed tool carries read-only/destructive hints', async () => {
+    const lean = await startServer({ env: mkEnv({ HPC_TOOLS: '' }) });
+    try {
+      const r = await lean.rpc('tools/list', {});
+      const names = r.result.tools.map(t => t.name);
+      for (const hidden of ['terminal_start', 'terminal_exec', 'ssh_interactive', 'template_save', 'template_list', 'resource_report', 'slurm_watches']) assert.ok(!names.includes(hidden), `${hidden} should be hidden`);
+      for (const kept of ['slurm_submit', 'job_run', 'job_wait', 'job_result', 'slurm_cancel', 'cluster_snapshot', 'sync_files', 'guide']) assert.ok(names.includes(kept), `${kept} should be listed`);
+      assert.equal(names.length, 20);
+      for (const t of r.result.tools) assert.equal(typeof t.annotations?.readOnlyHint, 'boolean', `${t.name} has no readOnlyHint`);
+      const hint = (n) => r.result.tools.find(t => t.name === n).annotations;
+      assert.equal(hint('job_result').readOnlyHint, true); assert.equal(hint('job_wait').readOnlyHint, true);
+      assert.equal(hint('slurm_cancel').destructiveHint, true); assert.equal(hint('ssh_exec').destructiveHint, true); assert.equal(hint('sync_files').destructiveHint, true);
+      assert.equal(hint('slurm_submit').readOnlyHint, false); assert.equal(hint('slurm_submit').destructiveHint, false);
+    } finally { await lean.stop(); }
+    const full = await startServer({ env: mkEnv() });
+    try {
+      const r = await full.rpc('tools/list', {});
+      for (const t of r.result.tools) assert.equal(typeof t.annotations?.readOnlyHint, 'boolean', `${t.name} has no readOnlyHint`);
+    } finally { await full.stop(); }
+  });
+
+  test('job_run: submit and wait in one call; a refused submit passes through; the same request_id waits on the same job', async () => {
+    const s = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '100' }) });
+    try {
+      await s.call('workdir_set', { path: ROOT_R });
+      const r = await s.call('job_run', { script: 'echo hi', job_name: 'jr1', request_id: 'jr-1', timeout_s: 10 });
+      assert.equal(r.isError, false, r.text);
+      assert.match(r.text, /^Submitted: job 541806\.\n=== job 541806 result ===\nVerdict: COMPLETED/);
+      assert.equal(execs(s).filter(e => /\| sbatch/.test(e.cmd)).length, 1);
+      const again = await s.call('job_run', { script: 'echo hi', job_name: 'jr1', request_id: 'jr-1', timeout_s: 10 });
+      assert.match(again.text, /^Already submitted \(same request_id\): job 541806\./);
+      assert.equal(execs(s).filter(e => /\| sbatch/.test(e.cmd)).length, 1, 'no second sbatch');
+      const bad = await s.call('job_run', { script: 'echo hi', job_name: 'bad name!', timeout_s: 5 });
+      assert.equal(bad.isError, true); assert.match(bad.text, /Submit rejected/);
+    } finally { await s.stop(); }
+    const gate = join(mkdtempSync(join(tmpdir(), 'run-gate-')), 'go');
+    const t = await startServer({ env: mkEnv({ HPC_WAIT_POLL_MS: '100', FAKE_RUNNING_UNTIL: gate }) });
+    try {
+      await t.call('workdir_set', { path: ROOT_R });
+      const r = await t.call('job_run', { script: 'sleep 99', job_name: 'jr2', timeout_s: 1 });
+      assert.match(r.text, /^Submitted: job 541806\.\nSTILL NOT FINISHED after 1 s: job 541806: RUNNING[\s\S]*job_wait 541806 again/);
+    } finally { await t.stop(); }
   });
 
   test('job_wait in agent mode refuses a job this tool did not submit', async () => {
