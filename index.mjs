@@ -2842,14 +2842,27 @@ server.tool('cluster_probe', 'Look something up on the cluster without a shell. 
     modules: name ? `module -t avail 2>&1 | grep -iF -e '${name}' | head -60` : 'module -t avail 2>&1 | head -80',
     conda_envs: 'conda env list 2>&1 | head -60',
     gpu_types: "sinfo -h -o '%P|%G|%D' 2>&1 | grep -i gpu | sort -u | head -60",
-    disk_quota: '(command -v myquota >/dev/null && myquota) 2>&1 | head -40 || true; df -h "$HOME" 2>&1 | tail -n +1 | head -5',
+    disk_quota: '(if command -v checkquota >/dev/null; then checkquota; elif command -v myquota >/dev/null; then myquota; fi) 2>&1 | head -30; df -h "$HOME" 2>&1 | head -5',
     which: `command -v '${name}' || echo "not found on PATH: ${name}"`,
   };
   // modules and conda come from the login profiles, so they need a login shell; the rest also work in the persistent shell.
   const login = ['modules', 'conda_envs', 'which', 'disk_quota'].includes(what);
   try {
-    const out = await sshExec(cmds[what], 20000, { login });
-    const hint = { modules: 'Put the module lines in HPC_PREAMBLE or in the script.', conda_envs: 'Activate with `conda activate <name>` in HPC_PREAMBLE.', gpu_types: 'Format: partition|gres|nodes. Pass the type as gpu_type, e.g. gpu_type "a100".' }[what];
+    let out = await sshExec(cmds[what], 20000, { login });
+    out = out.replace(/\u001b\[[0-9;]*m/g, ''); // colour codes from site scripts
+    if (what === 'gpu_types') {
+      // partition|gres|nodes -> one line per partition and GPU type: "partition: type x N per node, M node(s)"
+      const agg = new Map();
+      for (const line of out.split('\n')) {
+        const [part, gres, nodes] = line.split('|');
+        const m = /gpu:([\w.-]+):(\d+)/.exec(gres ?? '');
+        if (!m) continue;
+        const key = `${part.replace(/\*$/, '')}: ${m[1]} x ${m[2]} per node`;
+        agg.set(key, (agg.get(key) || 0) + (Number(nodes) || 0));
+      }
+      out = [...agg].map(([k, n]) => `${k}, ${n} node(s)`).join('\n');
+    }
+    const hint = { modules: 'Put the module lines in HPC_PREAMBLE or in the script.', conda_envs: 'Activate with `conda activate <name>` in HPC_PREAMBLE.', gpu_types: 'Pass the type name as gpu_type (the word after the partition, e.g. gpu_type \"nvidia_a40\"), with partition set to match.' }[what];
     return { content: [{ type: 'text', text: `=== ${what}${name ? ` ${name}` : ''}${HPC_HOSTS.length > 1 ? ` (on ${SSH_HOST})` : ''} ===\n${out || '(nothing found)'}${hint ? `\n${hint}` : ''}` }] };
   } catch (e) {
     return refuseText(`cluster_probe ${what} failed: ${sbatchCause(e)}`);

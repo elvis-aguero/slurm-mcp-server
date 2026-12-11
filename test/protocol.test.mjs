@@ -1941,7 +1941,7 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       const f = (await s.call('cluster_probe', { what: 'modules', name: 'CUDA' })).text;
       assert.match(f, /cuda\/12\.1/); assert.doesNotMatch(f, /gcc/);
       assert.match((await s.call('cluster_probe', { what: 'conda_envs' })).text, /ml\s+\/opt\/conda\/envs\/ml/);
-      assert.match((await s.call('cluster_probe', { what: 'gpu_types' })).text, /gpu\|gpu:a100:4\|8[\s\S]*gpu_type/);
+      assert.match((await s.call('cluster_probe', { what: 'gpu_types' })).text, /gpu: a100 x 4 per node, 8 node\(s\)[\s\S]*gpu_type/);
       assert.match((await s.call('cluster_probe', { what: 'disk_quota' })).text, /80G of 100G/);
       assert.match((await s.call('cluster_probe', { what: 'which', name: 'python3' })).text, /\/usr\/bin\/python3/);
       assert.match((await s.call('cluster_probe', { what: 'which', name: 'nonesuch' })).text, /not found on PATH: nonesuch/);

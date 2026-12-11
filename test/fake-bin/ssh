@@ -348,7 +348,7 @@ if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
   out('base   /opt/conda\nml     /opt/conda/envs/ml');
 } else if (/^sinfo -h -o '%P\|%G\|%D'/.test(cmd)) {
   out('gpu|gpu:a100:4|8\ngpu-debug|gpu:t4:1|2');
-} else if (/^\(command -v myquota/.test(cmd)) {
+} else if (/^\(if command -v checkquota/.test(cmd)) {
   out('Quota: 80G of 100G used');
 } else if ((r = cmd.match(/^command -v '([^']+)' \|\| echo/))) {
   if (r[1] === 'nonesuch') out('not found on PATH: nonesuch'); else out('/usr/bin/' + r[1]);
