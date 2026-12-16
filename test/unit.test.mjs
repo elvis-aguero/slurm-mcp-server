@@ -198,9 +198,10 @@ describe('RE_JOB_NAME', () => {
   for (const n of ['', 'x'.repeat(65), 'a b', 'a;b', "a'b", 'a/b', 'a$b']) test(`bad ${JSON.stringify(n.slice(0, 10))}`, () => assert.equal(M.RE_JOB_NAME.test(n), false));
 });
 
-describe('guardCommand', () => {
+describe('guardCommand (legacy transport: every pattern)', () => {
+  const guard = (c) => M.guardCommand(c, 'legacy');
   const allowed = ['ls -la /scratch', 'python train.py --epochs 3', 'cat results/log.txt | wc -l', 'sed s/a/b/ f', 'echo hi'];
-  for (const c of allowed) test(`allows ${c}`, () => assert.equal(M.guardCommand(c), null));
+  for (const c of allowed) test(`allows ${c}`, () => assert.equal(guard(c), null));
   // [rule, blocked example, near-miss that must pass]
   const rules = [
     ['heredoc', 'cat <<EOF > f', 'cat a > f'],
@@ -215,30 +216,41 @@ describe('guardCommand', () => {
   assert.equal(M.BLOCKED_PATTERNS.length, rules.length, 'one test pair per rule');
   rules.forEach(([name, blocked, passes], i) => {
     test(`rule ${i + 1} (${name}) blocks`, () => {
-      const r = M.guardCommand(blocked);
+      const r = guard(blocked);
       assert.ok(r && r.startsWith('BLOCKED:'), String(r));
       assert.equal(r, `BLOCKED: ${M.BLOCKED_PATTERNS[i].reason}`, 'blocked by the intended rule');
     });
-    test(`rule ${i + 1} (${name}) near-miss passes`, () => assert.equal(M.guardCommand(passes), null));
+    test(`rule ${i + 1} (${name}) near-miss passes`, () => assert.equal(guard(passes), null));
   });
   test('length limit', () => {
-    assert.equal(M.guardCommand('x'.repeat(M.MAX_CMD_LENGTH)), null);
-    assert.match(M.guardCommand('x'.repeat(M.MAX_CMD_LENGTH + 1)), /exceeds the 500-character limit/);
+    assert.equal(guard('x'.repeat(M.MAX_CMD_LENGTH)), null);
+    assert.match(guard('x'.repeat(M.MAX_CMD_LENGTH + 1)), /exceeds the 500-character limit/);
   });
   test('3-line commands are blocked by the ">2 lines" rule (BUG-3)', () => {
-    assert.equal(M.guardCommand('a\nb\nc'), `BLOCKED: ${M.BLOCKED_PATTERNS[2].reason}`);
-    assert.equal(M.guardCommand('a\n\nc'), `BLOCKED: ${M.BLOCKED_PATTERNS[2].reason}`);
-    assert.equal(M.guardCommand('a\nb\n'), null, 'a trailing newline is not a third line');
+    assert.equal(guard('a\nb\nc'), `BLOCKED: ${M.BLOCKED_PATTERNS[2].reason}`);
+    assert.equal(guard('a\n\nc'), `BLOCKED: ${M.BLOCKED_PATTERNS[2].reason}`);
+    assert.equal(guard('a\nb\n'), null, 'a trailing newline is not a third line');
   });
   test('"<<-EOF" heredoc is blocked by the heredoc rule (BUG-4)', () => {
-    assert.equal(M.guardCommand('cat <<-X > f'), `BLOCKED: ${M.BLOCKED_PATTERNS[0].reason}`);
-    assert.equal(M.guardCommand('cat <<- X > f'), `BLOCKED: ${M.BLOCKED_PATTERNS[0].reason}`);
+    assert.equal(guard('cat <<-X > f'), `BLOCKED: ${M.BLOCKED_PATTERNS[0].reason}`);
+    assert.equal(guard('cat <<- X > f'), `BLOCKED: ${M.BLOCKED_PATTERNS[0].reason}`);
   });
   test('python -c variants are blocked (BUG-4)', () => {
     for (const c of ['python3.11 -c import\\ os', 'python -u -c import\\ os', 'python -uc x', 'python3 -B -c x', '/usr/bin/python3 -c x']) {
-      assert.equal(M.guardCommand(c), `BLOCKED: ${M.BLOCKED_PATTERNS[1].reason}`, c);
+      assert.equal(guard(c), `BLOCKED: ${M.BLOCKED_PATTERNS[1].reason}`, c);
     }
-    for (const c of ['python3.11 train.py -c cfg', 'python -u train.py', 'python -m pip list']) assert.equal(M.guardCommand(c), null, c);
+    for (const c of ['python3.11 train.py -c cfg', 'python -u train.py', 'python -m pip list']) assert.equal(guard(c), null, c);
+  });
+});
+
+describe('guardCommand (persistent shell: the length cap only)', () => {
+  const g = (c) => M.guardCommand(c, 'persistent');
+  test('quotes, heredocs, several lines, grep, awk, sed -i and python -c pass', () => {
+    for (const c of ['git commit -m "fix: a\n\nbody with \'quotes\'"', "grep -E 'a|b' f", 'cat <<EOF > f\nx\nEOF', 'a\nb\nc\nd', 'awk \'{print $1}\' f', 'sed -i s/a/b/ f', 'python3 -c "print(1)"']) assert.equal(g(c), null, c);
+  });
+  test('the length cap still applies and names HPC_EXEC_MAX', () => {
+    assert.equal(g('x'.repeat(M.MAX_CMD_LENGTH)), null);
+    assert.match(g('x'.repeat(M.MAX_CMD_LENGTH + 1)), /exceeds the 500-character limit.*HPC_EXEC_MAX/);
   });
 });
 

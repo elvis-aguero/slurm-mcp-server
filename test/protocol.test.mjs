@@ -158,11 +158,20 @@ describe('normal scenario', async () => {
     const r = await s.call('ssh_exec', { command: 'cd /home/u && ls' });
     assert.equal(r.text, 'a.txt\nb.txt');
   });
-  test('ssh_exec blocks 3-line commands and <<-EOF (BUG-3, BUG-4)', async () => {
+  test('ssh_exec blocks 3-line commands and <<-EOF on the legacy transport only (BUG-3, BUG-4)', async () => {
     for (const command of ['a\nb\nc', 'cat <<-X > f', 'python3.11 -c x']) {
       const r = await s.call('ssh_exec', { command });
-      assert.equal(r.isError, true, command); assert.match(r.text, /^BLOCKED:/);
+      if (PERSISTENT) assert.ok(!/^BLOCKED:/.test(r.text), `${command}: ${r.text}`);
+      else { assert.equal(r.isError, true, command); assert.match(r.text, /^BLOCKED:/); }
     }
+  });
+  test('ssh_exec runs in the cwd it is given, and refuses a relative one', async () => {
+    const r = await s.call('ssh_exec', { command: 'ls', cwd: '/home/u' });
+    assert.equal(r.isError, false, r.text);
+    const logged = JSON.stringify(s.logEntries());
+    assert.ok(PERSISTENT ? true : /cd -- \/home\/u \|\| exit 1; ls/.test(logged), logged.slice(-400));
+    const bad = await s.call('ssh_exec', { command: 'ls', cwd: 'relative/dir' });
+    assert.equal(bad.isError, true); assert.match(bad.text, /cwd must be an absolute path/);
   });
   test('tools/list returns 29 tools (HPC_TOOLS=full)', async () => {
     const r = await s.rpc('tools/list', {});
@@ -311,7 +320,8 @@ describe('normal scenario', async () => {
   });
   test('ssh_exec guard blocks heredoc, python -c, quotes, >500 chars — before any ssh', async () => {
     const before = s.logEntries().length;
-    for (const command of ['cat <<EOF > f', 'python3 -c import\\ os', 'echo "x"', "echo 'x'", `ls ${'a'.repeat(501)}`]) {
+    // the persistent shell frames commands in base64: only the length cap applies; the legacy transport blocks every pattern
+    for (const command of (PERSISTENT ? [`ls ${'a'.repeat(501)}`] : ['cat <<EOF > f', 'python3 -c import\\ os', 'echo "x"', "echo 'x'", `ls ${'a'.repeat(501)}`])) {
       const r = await s.call('ssh_exec', { command });
       assert.equal(r.isError, true, command);
       assert.match(r.text, /^BLOCKED:/);

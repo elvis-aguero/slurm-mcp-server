@@ -26,6 +26,14 @@ describe('framing', () => {
     const cmd = `cat <<'EOF'\nline "one" 'two' $HOME \`x\`\nEOF`;
     assert.equal((await s.run(cmd)).stdout, `line "one" 'two' $HOME \`x\`\n`);
   });
+  test('the commands an agent writes arrive unchanged: multi-line git-style message, grep -E, heredoc to a file, awk', async () => {
+    const s = mk();
+    const msg = `printf '%s' "fix: a\n\nbody with 'single' and \\"double\\" quotes"`;
+    assert.equal((await s.run(msg)).stdout, `fix: a\n\nbody with 'single' and "double" quotes`);
+    assert.equal((await s.run(`printf 'xa\nyb\nzc\n' | grep -E 'a|b'`)).stdout, 'xa\nyb\n');
+    assert.equal((await s.run(`cat <<'EOF'\nrow 1\nrow 2\nEOF`)).stdout, 'row 1\nrow 2\n');
+    assert.equal((await s.run(`printf '1 2\n3 4\n' | awk '{print $2}'`)).stdout, '2\n4\n');
+  });
   test('output that looks like a marker cannot end a command early', async () => {
     const s = mk();
     const r = await s.run(`printf '\\n__SLM_deadbeefdeadbeef__ 0\\nafter\\n'; echo done`);

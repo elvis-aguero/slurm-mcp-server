@@ -1716,12 +1716,18 @@ const BLOCKED_PATTERNS = [
   { re: /^\s*awk\b/, reason: 'awk through ssh_exec is not allowed ($variables are expanded by the shell). Write a .py script and upload it with sync_files' },
   { re: /^\s*sed\s+-/, reason: 'sed through ssh_exec is not allowed (regex escaping problems). Use ssh_write_file or upload a script' },
 ];
-const MAX_CMD_LENGTH = 500; // a command over 500 characters is most likely embedded code
+// HPC_EXEC_MAX raises (or lowers) the length cap; the default 500 is what a command that embeds code usually exceeds. The persistent
+// shell takes up to 100 000 bytes.
+const MAX_CMD_LENGTH = (() => { const n = Number(process.env.HPC_EXEC_MAX); return Number.isInteger(n) && n >= 1 ? Math.min(n, 100_000) : 500; })();
 
-function guardCommand(cmd) {
+// The pattern list guards the LEGACY transport only (HPC_SHELL=legacy), which wraps the command in `bash --login -c '...'`: there a quote,
+// a heredoc or a third line breaks the command. The persistent shell frames every command in base64 (lib/remote-shell.mjs; test/remote-shell.test.mjs
+// proves quotes, heredocs and newlines arrive unchanged), so only the length cap applies to it.
+function guardCommand(cmd, mode = SHELL_MODE) {
   if (cmd.length > MAX_CMD_LENGTH) {
-    return `BLOCKED: command length ${cmd.length} exceeds the ${MAX_CMD_LENGTH}-character limit. Write a script file, upload it with sync_files, then run it with ssh_exec`;
+    return `BLOCKED: command length ${cmd.length} exceeds the ${MAX_CMD_LENGTH}-character limit. Write a script file, upload it with sync_files, then run it with ssh_exec${mode === 'persistent' ? ' (or raise the limit with HPC_EXEC_MAX, up to 100000)' : ''}`;
   }
+  if (mode !== 'legacy') return null;
   for (const { re, reason } of BLOCKED_PATTERNS) {
     if (re.test(cmd)) return `BLOCKED: ${reason}`;
   }
@@ -1752,8 +1758,9 @@ function compressOutput(cmd, out) {
   return out;
 }
 
-server.tool('ssh_exec', 'Execute a command on HPC via SSH', {
-  command: z.string().describe('Shell command to run on HPC. Max 500 chars. No heredoc, no python -c, no multi-line code. Write scripts locally and upload via sync_files.'),
+server.tool('ssh_exec', 'Execute a command on HPC via SSH (runs on the login node: put heavy work in a job or a session)', {
+  command: z.string().describe(`Shell command to run on HPC. Quotes, heredocs and several lines are fine in the default persistent shell (max ${MAX_CMD_LENGTH} chars, HPC_EXEC_MAX raises it). With HPC_SHELL=legacy: no quotes, heredoc, python -c or more than 2 lines.`),
+  cwd: z.string().optional().describe('Absolute directory to run the command in (the command starts there; nothing carries over between calls)'),
   // Why min 1000: Node treats timeout 0 as "no timeout", and the ssh call is
   // synchronous — it would block the whole server indefinitely.
   timeout: z.number().int().min(1000).max(600000).optional().default(30000).describe('Timeout in ms (1000-600000, default 30000)'),
@@ -1762,8 +1769,16 @@ server.tool('ssh_exec', 'Execute a command on HPC via SSH', {
   // Hard block prohibited patterns
   const blocked = guardCommand(args.command);
   if (blocked) return { content: [{ type: 'text', text: blocked }], isError: true };
+  let command = args.command;
+  if (args.cwd != null) {
+    const cwdBad = !args.cwd.startsWith('/') ? 'cwd must be an absolute path'
+      : /[\u0000-\u001f\u007f]/.test(args.cwd) ? 'cwd contains a control character'
+      : (SHELL_MODE === 'legacy' && !/^[\w./@+:=,-]+$/.test(args.cwd)) ? 'with HPC_SHELL=legacy cwd may hold only letters, digits and _ . / @ + : = , -' : null;
+    if (cwdBad) return refuseText(`ssh_exec rejected: ${cwdBad}.`);
+    command = SHELL_MODE === 'persistent' ? `cd -- ${shq(args.cwd)} || exit 1\n${args.command}` : `cd -- ${args.cwd} || exit 1; ${args.command}`;
+  }
   try {
-    const out = await sshExec(args.command, args.timeout, { login: true }); // generic commands keep the login-shell environment
+    const out = await sshExec(command, args.timeout, { login: true }); // generic commands keep the login-shell environment
     // A manual call just proved the cluster reachable: end the poller's
     // backoff for it (up to 10 min) so watches resume on the next cycle.
     noteHostSuccess(SSH_HOST);
