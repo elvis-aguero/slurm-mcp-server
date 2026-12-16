@@ -2021,8 +2021,11 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       assert.equal((await s.call('session_start', { name: 'bad name' })).isError, true);
       assert.equal((await s.call('session_stop', { session: 'ghost' })).isError, true);
       const stop = await s.call('session_stop', { session: 'dev' });
-      assert.match(stop.text, /cancelled/);
+      assert.match(stop.text, /Session dev \(job \d+\): cancel sent\. The scheduler may list the job as COMPLETING/);
+      assert.doesNotMatch(stop.text, /the node is free\.$/);
       assert.match((await s.call('session_list')).text, /two/); assert.doesNotMatch((await s.call('session_list')).text, /dev\s+job/);
+      const stopTwo = await s.call('session_stop', { session: 'two', wait: true, wait_s: 5 });
+      assert.match(stopTwo.text, /cancel sent\. The job left the queue after \d+ s: the node is free\./);
     } finally { await s.stop(); }
   });
 

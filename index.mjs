@@ -3056,9 +3056,11 @@ server.tool('session_list', 'List your open sessions: name, job id, state, node,
   } catch (e) { return refuseText(`session_list failed: ${briefSshError(e)}`); }
 });
 
-server.tool('session_stop', 'End a session: cancels its holder job and frees the node. Only sessions this tool started can be stopped.', {
+server.tool('session_stop', 'End a session: sends the cancel for its holder job. The scheduler may list the job as COMPLETING for a minute or two before the node is free; wait=true polls until it has left the queue. Only sessions this tool started can be stopped.', {
   session: z.string().describe('Session name or job id (see session_list)'),
-}, async ({ session }) => {
+  wait: z.boolean().optional().default(false).describe('Poll the queue until the job has left it (at most wait_s seconds)'),
+  wait_s: z.number().int().min(5).max(300).optional().default(120).describe('Most seconds to wait when wait=true (default 120)'),
+}, async ({ session, wait, wait_s }) => {
   let rows;
   try { rows = await sessionRows(); } catch (e) { return refuseText(`session_stop failed: could not read the queue (${briefSshError(e)}). Nothing was cancelled.`); }
   const s = findSession(rows, session);
@@ -3066,7 +3068,17 @@ server.tool('session_stop', 'End a session: cancels its holder job and frees the
   try { await sshExec(`scancel '${s.id}'`, 20000); } catch (e) { return refuseText(`session_stop failed: ${briefSshError(e)}`); }
   try { const d = loadSessions(); delete d[sessKey(s.id)]; saveSessions(d); } catch { /* the record is only a cache */ }
   try { removeWatch(s.id, SSH_HOST); } catch { /* no watch is fine */ }
-  return { content: [{ type: 'text', text: `Session ${s.name} (job ${s.id}) cancelled; the node is free.` }] };
+  const sent = `Session ${s.name} (job ${s.id}): cancel sent.`;
+  if (!wait) return { content: [{ type: 'text', text: `${sent} The scheduler may list the job as COMPLETING for a minute or two; the node is free when it has left the queue (session_stop with wait=true polls for it).` }] };
+  const pollMs = Number(process.env.SLURM_MCP_STOP_POLL_MS) > 0 ? Number(process.env.SLURM_MCP_STOP_POLL_MS) : 5000;
+  const t0 = Date.now();
+  while (Date.now() - t0 < wait_s * 1000) {
+    let now;
+    try { now = await sessionRows(); } catch (e) { return { content: [{ type: 'text', text: `${sent} Could not read the queue to confirm (${briefSshError(e)}).` }], isError: true }; }
+    if (!now.some((r) => String(r.id) === String(s.id))) return { content: [{ type: 'text', text: `${sent} The job left the queue after ${Math.round((Date.now() - t0) / 1000)} s: the node is free.` }] };
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  return { content: [{ type: 'text', text: `${sent} After ${wait_s} s the job is still in the queue (COMPLETING). Check with session_list.` }] };
 });
 
 server.tool('cluster_snapshot', 'One-call state of your work on the cluster: running and pending jobs (time left, CPUs, memory, QoS, node or pending reason), usage against the QoS pool and your per-user cap, and ⚠ warnings (pool nearly full, job that will never start, failed query). Read-only. Call it before submitting a batch.', {}, async () => {
