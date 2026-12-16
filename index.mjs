@@ -10,6 +10,7 @@ import { execSync, execFileSync, spawnSync, spawn as spawnChild, execFile as exe
 import { RemoteShell } from './lib/remote-shell.mjs';
 import { buildSnapshotCommand, parseSnapshot, formatSnapshot } from './lib/snapshot.mjs';
 import { TOOL_ANNOTATIONS, LEAN_HIDDEN } from './lib/toolmeta.mjs';
+import { readCommand, splitRead, editFile } from './lib/edit.mjs';
 import { describeLimits, loadLimits, limitsForHost, normalizeLimits, checkRequest, arrayTaskCount, confinedPath, confinedLocal, hasSbatchDirective, gresGpuCount, AGENT_DENIED_TOOLS } from './lib/policy.mjs';
 import { Ledger, baseJobId } from './lib/ledger.mjs';
 import { withFileLock as withProcessLock } from './lib/lock.mjs';
@@ -1838,21 +1839,46 @@ server.tool('ssh_write_file', 'Write content to a file on HPC. Use this instead 
   }
 });
 
-server.tool('ssh_read_file', 'Read a file from HPC. Use this instead of ssh_exec with cat.', {
+// The stamp (mtime:size) of each file this server last read, for ssh_edit_file's "has it changed since you read it" check.
+const readStamps = new Map();
+const stampKey = (path) => `${SSH_HOST}:${path}`;
+
+server.tool('ssh_read_file', 'Read a file from HPC. Use this instead of ssh_exec with cat. offset/limit read a window of lines (offset is the first line, from 1); head/tail read the first/last N lines. ssh_edit_file needs a read first.', {
   path: z.string().describe('Absolute file path on HPC'),
   tail: z.number().optional().describe('Only read last N lines'),
   head: z.number().optional().describe('Only read first N lines'),
+  offset: z.number().int().min(1).optional().describe('First line to read (1-based); with limit, a window of lines'),
+  limit: z.number().int().min(1).optional().describe('Number of lines to read, from offset (default: from line 1)'),
 }, async (args) => {
   { const _e = await agentRemoteRealErr(args.path); if (_e) return refuseText(_e); }
+  if ((args.offset != null || args.limit != null) && (args.head || args.tail)) return refuseText('ssh_read_file: use offset/limit, or head, or tail; not both.');
+  if (args.head && args.tail) return refuseText('ssh_read_file: use head or tail, not both.');
   try {
-    let cmd = `cat '${args.path.replace(/'/g, "'\"'\"'")}'`;
-    if (args.tail) cmd = `tail -n ${args.tail} '${args.path.replace(/'/g, "'\"'\"'")}'`;
-    if (args.head) cmd = `head -n ${args.head} '${args.path.replace(/'/g, "'\"'\"'")}'`;
-    const out = await sshExec(cmd, 15000);
-    return { content: [{ type: 'text', text: out || '(empty file)' }] };
+    const raw = await sshExec(readCommand(args), 15000);
+    const { stamp, text } = splitRead(raw);
+    if (stamp) readStamps.set(stampKey(args.path), stamp);
+    return { content: [{ type: 'text', text: text || '(empty file)' }] };
   } catch (e) {
-    if (e?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || /maxBuffer/.test(String(e?.message))) return { content: [{ type: 'text', text: 'Read failed: the output is over 5 MB. Read part of it with tail or head (a number of lines), or download it with sync_files.' }], isError: true };
+    if (e?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || /maxBuffer/.test(String(e?.message))) return { content: [{ type: 'text', text: 'Read failed: the output is over 5 MB. Read part of it with offset/limit, tail or head.' }], isError: true };
     return { content: [{ type: 'text', text: `Read failed: ${String(e?.message ?? e)}` }], isError: true };
+  }
+});
+
+server.tool('ssh_edit_file', 'Replace ONE exact string in a text file on HPC, like an Edit tool. Read the file with ssh_read_file first; the edit is refused if the file changed since that read, if old_string is not found, or if it occurs more than once (add surrounding lines). The file is replaced atomically. Needs the persistent shell (the default).', {
+  path: z.string().describe('Absolute file path on HPC'),
+  old_string: z.string().describe('The exact text to replace (must occur exactly once)'),
+  new_string: z.string().describe('The replacement text'),
+}, async (args) => {
+  { const _e = await agentRemoteRealErr(args.path); if (_e) return refuseText(_e); }
+  if (SHELL_MODE !== 'persistent') return refuseText('ssh_edit_file needs the persistent shell (HPC_SHELL=persistent, the default).');
+  if (!args.path.startsWith('/')) return refuseText('Edit refused: the path must be absolute.');
+  try {
+    const r = await editFile(shellFor(SSH_HOST), { path: args.path, oldString: args.old_string, newString: args.new_string, stamp: readStamps.get(stampKey(args.path)) ?? null });
+    if (!r.ok) return refuseText(r.text);
+    if (r.stamp) readStamps.set(stampKey(args.path), r.stamp); else readStamps.delete(stampKey(args.path));
+    return { content: [{ type: 'text', text: r.text }] };
+  } catch (e) {
+    return refuseText(`Edit failed: ${briefSshError(e)}`);
   }
 });
 

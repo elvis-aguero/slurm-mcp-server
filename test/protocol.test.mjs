@@ -175,7 +175,7 @@ describe('normal scenario', async () => {
   });
   test('tools/list returns 29 tools (HPC_TOOLS=full)', async () => {
     const r = await s.rpc('tools/list', {});
-    assert.equal(r.result.tools.length, 34);
+    assert.equal(r.result.tools.length, 35);
     for (const n of ['slurm_submit', 'slurm_watches', 'ssh_exec', 'ssh_write_file', 'cluster_info', 'cluster_snapshot', 'job_result', 'job_wait', 'guide']) {
       assert.ok(r.result.tools.some(t => t.name === n), n);
     }
@@ -313,6 +313,20 @@ describe('normal scenario', async () => {
     const r = await s.call('slurm_logs', { job_id: '541806', lines: 5 });
     assert.match(r.text, /epoch 2 loss 0\.5/);
     assert.ok(execs(s).some(e => e.cmd === "tail -n 5 '/home/u/proj/results/logs/slurm_541806.out'"));
+  });
+  test('ssh_read_file offset/limit: a window of lines, no stamp line in the reply; head with offset is refused', async () => {
+    const r = await s.call('ssh_read_file', { path: '/home/u/proj/log.txt', offset: 5, limit: 2 });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.text, 'epoch 1 loss 0.9\nepoch 2 loss 0.5');
+    assert.ok(execs(s).some(e => /tail -n \+5 -- '\/home\/u\/proj\/log\.txt' \| head -n 2$/.test(e.cmd)), JSON.stringify(execs(s).slice(-2)));
+    const bad = await s.call('ssh_read_file', { path: '/home/u/proj/log.txt', offset: 5, head: 3 });
+    assert.equal(bad.isError, true); assert.match(bad.text, /not both/);
+  });
+  test('ssh_edit_file is refused until the file has been read, and says so before any remote call', async () => {
+    const before = s.logEntries().length;
+    const r = await s.call('ssh_edit_file', { path: '/home/u/proj/never-read.txt', old_string: 'a', new_string: 'b' });
+    assert.equal(r.isError, true); assert.match(r.text, /read the file with ssh_read_file first/);
+    assert.equal(s.logEntries().length, before === s.logEntries().length ? before : before, 'no write');
   });
   test('ssh_exec runs allowed commands', async () => {
     const r = await s.call('ssh_exec', { command: 'ls /home/u/proj' });
@@ -2213,7 +2227,7 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
       const names = r.result.tools.map(t => t.name);
       for (const hidden of ['terminal_start', 'terminal_exec', 'ssh_interactive', 'template_save', 'template_list', 'resource_report', 'slurm_watches']) assert.ok(!names.includes(hidden), `${hidden} should be hidden`);
       for (const kept of ['slurm_submit', 'job_wait', 'job_result', 'slurm_cancel', 'cluster_snapshot', 'sync_files', 'guide']) assert.ok(names.includes(kept), `${kept} should be listed`);
-      assert.equal(names.length, 24);
+      assert.equal(names.length, 25);
       for (const t of r.result.tools) assert.equal(typeof t.annotations?.readOnlyHint, 'boolean', `${t.name} has no readOnlyHint`);
       const hint = (n) => r.result.tools.find(t => t.name === n).annotations;
       assert.equal(hint('job_result').readOnlyHint, true); assert.equal(hint('job_wait').readOnlyHint, true);

@@ -390,6 +390,8 @@ if (/\|\s*sbatch\b/.test(cmd) || /^sbatch\s/.test(cmd)) {
   out(r[2]);
 } else if (/^head -n 500 '/.test(cmd) && process.env.FAKE_SCRIPT_HEADER != null) {
   out(process.env.FAKE_SCRIPT_HEADER);
+} else if (/^\{ stat -c .* echo nostat; (cat|tail|head) /.test(cmd)) {
+  out('1700000000:42\nepoch 1 loss 0.9\nepoch 2 loss 0.5'); // ssh_read_file: the stamp line, then the file
 } else if (/^(tail|head) -n \d+ '/.test(cmd) || /^tail -c \d+ '/.test(cmd) || /^cat '/.test(cmd)) {
   out('epoch 1 loss 0.9\nepoch 2 loss 0.5');
 } else if (/^ls\b/.test(cmd) || /(&&|;)\s*ls\b/.test(cmd)) {

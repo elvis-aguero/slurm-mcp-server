@@ -15,17 +15,18 @@ Execute a command on HPC via SSH.
 **Parameters:**
 | Name | Type | Required | Default | Description |
 |------|------|:---:|---------|-------------|
-| command | string | ✅ | — | Shell command (max 500 chars). No heredoc, python -c, or multi-line. |
+| command | string | ✅ | — | Shell command (max 500 chars; `HPC_EXEC_MAX` raises it, up to 100000). Quotes, heredocs and several lines are fine in the default persistent shell. |
+| cwd | string | ❌ | — | Absolute directory the command starts in (nothing carries over between calls) |
 | timeout | number | ❌ | 30000 | Timeout in milliseconds, integer 1000–600000 (0 = "no timeout" is rejected: the call is synchronous) |
 | verbose | boolean | ❌ | false | Force full output (bypass noise filter) |
 
-**Command Guard:** The following patterns are blocked:
+**Command Guard:** In the default persistent shell (`HPC_SHELL=persistent`) only the length cap applies: every command is framed in base64, so quotes, heredocs and newlines cannot break it. With `HPC_SHELL=legacy` (the command is wrapped in `bash --login -c '...'`) these patterns are blocked:
 - Heredocs (`<<EOF`, `<<-EOF`)
 - `python -c` inline code (any version / flags: `python3.11 -c`, `python -u -c`)
 - Multi-line commands (3 or more lines)
 - Double quotes, single quotes
 - `grep`, `awk`, `sed` commands
-- Commands over 500 characters
+- Commands over the length cap (500 characters by default)
 
 **Output filter:** simple commands like `cd`/`mkdir`/`source` are reduced to their first line and `ls`-style listings to 30 lines; compound commands (`&&`, `;`, `|`) are always returned in full. Use `verbose: true` to bypass.
 
@@ -42,6 +43,24 @@ Read a file from HPC.
 | path | string | ✅ | — | Absolute file path on HPC |
 | tail | number | ❌ | — | Only read last N lines |
 | head | number | ❌ | — | Only read first N lines |
+| offset | integer | ❌ | — | First line to read (1-based); with `limit`, a window of lines |
+| limit | integer | ❌ | — | Number of lines to read, from `offset` (default from line 1) |
+
+`offset`/`limit` cannot be combined with `head` or `tail`. Every read records the file's `mtime:size` so that `ssh_edit_file` can tell whether the file changed since.
+
+---
+
+### ssh_edit_file
+Replace ONE exact string in a text file on HPC, like an Edit tool. Needs the persistent shell (the default).
+
+**Parameters:**
+| Name | Type | Required | Default | Description |
+|------|------|:---:|---------|-------------|
+| path | string | ✅ | — | Absolute file path on HPC |
+| old_string | string | ✅ | — | Exact text to replace; must occur exactly once |
+| new_string | string | ✅ | — | Replacement text |
+
+Refused (nothing is changed) when the file was not read with `ssh_read_file` first, when it changed since that read, when `old_string` is not found or occurs more than once, or when the file is over 5 MB or binary. The file is replaced atomically (a temp file in the same directory, then a rename; the mode is kept; a symlink is edited through).
 
 ---
 
