@@ -325,7 +325,7 @@ describe('normal scenario', async () => {
   test('ssh_edit_file is refused until the file has been read, and says so before any remote call', async () => {
     const before = s.logEntries().length;
     const r = await s.call('ssh_edit_file', { path: '/home/u/proj/never-read.txt', old_string: 'a', new_string: 'b' });
-    assert.equal(r.isError, true); assert.match(r.text, /read the file with ssh_read_file first/);
+    assert.equal(r.isError, true); assert.match(r.text, PERSISTENT ? /read the file with ssh_read_file first/ : /needs the persistent shell/);
     assert.equal(s.logEntries().length, before === s.logEntries().length ? before : before, 'no write');
   });
   test('ssh_exec runs allowed commands', async () => {
@@ -2213,16 +2213,33 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     } finally { await s.stop(); }
   });
 
-  test('round 4: active GPUs count per node x nodes and every typed entry of a mixed gres; slurm_submit_file is refused while caps are set', async () => {
-    const s = await startServer({ env: mkEnv({ HPC_LIMITS: '{"*":{"max_gpus":2,"max_active_gpus":10}}', FAKE_ACTIVE_JOBS: '700|RUNNING||4|gres/gpu:2|4;701|RUNNING||2|gpu:a100:1,gpu:v100:2|1' }) });
+  test('round 4: active GPUs count per node x nodes and every typed entry of a mixed gres; slurm_submit_file checks the header against the caps', async () => {
+    const s = await startServer({ env: mkEnv({ FAKE_SCRIPT_HEADER: '#!/bin/bash\n#SBATCH --gres=gpu:3\n#SBATCH --time=01:00:00\n#SBATCH --mem=1G\nsrun x', HPC_LIMITS: '{"*":{"max_gpus":2,"max_active_gpus":10}}', FAKE_ACTIVE_JOBS: '700|RUNNING||4|gres/gpu:2|4;701|RUNNING||2|gpu:a100:1,gpu:v100:2|1' }) });
     try {
       // 8 (4 nodes x 2) + 3 (mixed) = 11 active: even one new GPU is over 10
       const r = await s.call('slurm_submit', { script: 'echo hi', partition: 'batch', gpus: 1, time: '01:00:00' });
       assert.match(r.text, /11 active GPU\(s\) \+ 1 new/);
       const f = await s.call('slurm_submit_file', { path: '/home/u/big.sh' });
-      assert.equal(f.isError, true); assert.match(f.text, /slurm_submit_file is refused while HPC_LIMITS is set/);
+      assert.equal(f.isError, true); assert.match(f.text, /from the #SBATCH header of \/home\/u\/big\.sh/); assert.match(f.text, /3 GPU\(s\)/);
       assert.equal(execs(s).some(e => /^sbatch '/.test(e.cmd)), false);
     } finally { await s.stop(); }
+  });
+
+  test('slurm_submit_file under HPC_LIMITS: an in-cap header submits; an unknown directive, a missing --time and an over-cap time are refused, naming the cause', async () => {
+    const run = async (header, limits = { '*': { max_time: '01:00:00', max_mem: '8G', max_gpus: 0, max_cpus: 4 } }) => {
+      const s = await startServer({ env: mkEnv({ FAKE_SCRIPT_HEADER: header, HPC_LIMITS: JSON.stringify(limits) }) });
+      try { const r = await s.call('slurm_submit_file', { path: '/home/u/job.sh' }); return { r, sbatch: execs(s).some((e) => /^sbatch '/.test(e.cmd)) }; } finally { await s.stop(); }
+    };
+    const ok = await run('#!/bin/bash\n#SBATCH -t 00:30:00\n#SBATCH --mem=2G\n#SBATCH -c 2\nsrun x');
+    assert.equal(ok.r.isError, false, ok.r.text); assert.equal(ok.sbatch, true);
+    const unknown = await run('#!/bin/bash\n#SBATCH --time=00:30:00\n#SBATCH --mem=2G\n#SBATCH --exclusive\nsrun x');
+    assert.equal(unknown.r.isError, true); assert.match(unknown.r.text, /directive --exclusive is not recognised/); assert.equal(unknown.sbatch, false);
+    const noTime = await run('#!/bin/bash\n#SBATCH --mem=2G\nsrun x');
+    assert.match(noTime.r.text, /no --time/); assert.equal(noTime.sbatch, false);
+    const over = await run('#!/bin/bash\n#SBATCH --time=03:00:00\n#SBATCH --mem=2G\nsrun x');
+    assert.match(over.r.text, /time 03:00:00 is over the cap 01:00:00/); assert.equal(over.sbatch, false);
+    const late = await run('#!/bin/bash\nsrun x\n#SBATCH --time=99:00:00');                  // after the first command: sbatch ignores it, and so does the check
+    assert.match(late.r.text, /no --time/);
   });
 
   test('agent-first: nodes defaults to 1 and is written into the script', async () => {

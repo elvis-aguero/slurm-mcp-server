@@ -11,6 +11,7 @@ import { RemoteShell } from './lib/remote-shell.mjs';
 import { buildSnapshotCommand, parseSnapshot, formatSnapshot } from './lib/snapshot.mjs';
 import { TOOL_ANNOTATIONS, LEAN_HIDDEN } from './lib/toolmeta.mjs';
 import { readCommand, splitRead, editFile } from './lib/edit.mjs';
+import { requestFromHeader } from './lib/sbatch-header.mjs';
 import { describeLimits, loadLimits, limitsForHost, normalizeLimits, checkRequest, arrayTaskCount, confinedPath, confinedLocal, hasSbatchDirective, gresGpuCount, AGENT_DENIED_TOOLS } from './lib/policy.mjs';
 import { Ledger, baseJobId } from './lib/ledger.mjs';
 import { withFileLock as withProcessLock } from './lib/lock.mjs';
@@ -2837,8 +2838,6 @@ server.tool('slurm_submit_file', 'Submit an existing .slurm/.sh script file on H
   path: z.string().describe('Absolute path to the .slurm/.sh file on HPC'),
 }, async (args) => {
   try {
-    // The script is not rendered by this tool, so its resources cannot be checked against the caps: refuse rather than bypass them.
-    if (LIMITS) return refuseText('slurm_submit_file is refused while HPC_LIMITS is set: the file\'s resources cannot be checked against the caps. Use slurm_submit.');
     // Basic path validation
     if (!args.path.startsWith('/')) {
       return { content: [{ type: 'text', text: 'Path must be absolute' }], isError: true };
@@ -2846,6 +2845,30 @@ server.tool('slurm_submit_file', 'Submit an existing .slurm/.sh script file on H
     if (UNSAFE_PATH.test(args.path)) {
       return { content: [{ type: 'text', text: 'Path contains unsafe characters' }], isError: true };
     }
+    // HPC_LIMITS: the script is not rendered by this tool, so its #SBATCH header is read and checked against the caps first. Anything the
+    // header does that cannot be checked (an unknown directive, no --time under max_time, no --mem under max_mem) is a refusal that names it.
+    if (LIMITS) {
+      const lim = limitsFor(SSH_HOST);
+      if (!lim) return refuseText(`Submit refused: HPC_LIMITS has no entry for ${SSH_HOST} and no "*" default.`);
+      let header;
+      try { header = await sshExec(`head -n ${SCRIPT_HEADER_LINES} '${args.path.replace(/'/g, "'\\''")}'`, 10000); } catch (e) {
+        return refuseText(`Submit refused: could not read the #SBATCH header of ${args.path} to check it against the caps (${briefSshError(e)}). Nothing was submitted.`);
+      }
+      const h = requestFromHeader(header, { parseTime: parseSlurmTime, parseMem: memToMB, gresGpuCount, arrayTaskCount, defaultPartition: defaultPartition() });
+      const problems = [...h.problems];
+      if (lim.max_time != null && h.missingTime) problems.push('the script has no --time: the partition default would apply and cannot be checked against max_time');
+      if (lim.max_mem != null && h.missingMem) problems.push('the script has no --mem or --mem-per-cpu: the default would apply and cannot be checked against max_mem');
+      if (problems.length) return refuseText(`Submit refused by the configured limits (HPC_LIMITS): the #SBATCH header of ${args.path} cannot be checked:\n${problems.map((x) => ` - ${x}`).join('\n')}\nNothing was submitted.`);
+      if (h.request.account != null && !(lim.accounts ?? [SLURM_ACCOUNT].filter(Boolean)).includes(h.request.account)) return refuseText(`Submit refused: account "${h.request.account}" is not allowed on ${SSH_HOST}.`);
+      if (h.request.qos != null && !(lim.qos ?? []).includes(h.request.qos)) return refuseText(`Submit refused: qos "${h.request.qos}" is not allowed.`);
+      const needsActive = lim.max_active_jobs != null || lim.max_active_cpus != null || lim.max_active_gpus != null;
+      let usage = null;
+      if (needsActive) { try { usage = usageOf(await activeRows()); } catch { usage = null; } }
+      const violations = [];
+      for (const partition of h.partitions) for (const v of checkRequest(lim, { ...h.request, partition }, usage)) if (!violations.includes(v)) violations.push(v);
+      if (violations.length) return refuseText(`Submit refused by the configured limits (HPC_LIMITS), from the #SBATCH header of ${args.path}:\n${violations.map((x) => ` - ${x}`).join('\n')}\nNothing was submitted.`);
+    }
+
     const out = await sshExec(`sbatch '${args.path.replace(/'/g, "'\\''")}'`, 60000);
 
     // Register watch if job submitted

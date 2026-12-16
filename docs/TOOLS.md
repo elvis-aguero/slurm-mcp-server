@@ -146,6 +146,8 @@ Submit an existing `.slurm`/`.sh` script already on the cluster, and register a 
 |------|------|:---:|---------|-------------|
 | path | string | ✅ | — | Absolute path to the script on HPC |
 
+With `HPC_LIMITS` set, the script's `#SBATCH` header (the lines before the first command) is read first and checked against the caps: partition, time, memory, CPUs, GPUs, array size, account, qos and the active-usage caps. A header the tool cannot check is refused with the reason (an unknown directive; no `--time` when `max_time` is set; no `--mem` or `--mem-per-cpu` when `max_mem` is set), and nothing is submitted. Not available in agent mode.
+
 ---
 
 ### slurm_cancel

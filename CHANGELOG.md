@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## Unreleased
 
 ### Added
+- `ssh_exec` takes `cwd` (absolute): the command starts there. In the default persistent shell it takes quotes, heredocs and several lines (only the length cap applies; `HPC_EXEC_MAX`, default 500, up to 100000, sets it); the pattern guard applies to `HPC_SHELL=legacy` only.
+- `ssh_read_file` takes `offset` and `limit` (lines). New `ssh_edit_file`: replace one exact string, refused when the file was not read first, changed since, or `old_string` is missing or not unique; atomic replace.
+- Agent mode keeps `session_start`, `session_exec`, `session_list` and `session_stop` (capped and tagged start, `cwd` confined to the agent root).
+- `slurm_submit_file` under `HPC_LIMITS` reads the script's `#SBATCH` header and checks it against the caps instead of refusing; a header it cannot check is refused with the reason.
+- `session_stop` says "cancel sent" (the scheduler may list the job as COMPLETING for a minute or two) and takes `wait=true` to poll until the job has left the queue.
 - `slurm_submit` takes `modules` (list, loaded with `module load`) and `conda_env` (name or path, `conda activate`). They run after the site preamble and before the script. A failed module stops the job with exit 97, a failed env with exit 98, each with a clear log line.
 - `session_start`, `session_exec`, `session_list`, `session_stop`: a shell-like session on one held compute node. `session_exec` runs a command with `srun --overlap` on that node (a hostname check runs first), keeps the working directory between commands, returns the exit code, and applies the session's `modules` / `conda_env` from an environment captured once at start (about 0.3 s per command on Oscar, measured live; a login shell per command took 5 s). The holder job ends at its time limit; at most 2 sessions (`HPC_MAX_SESSIONS`). Not registered in agent mode.
 - `cluster_probe` (checked read-only on Oscar): read-only lookups with no shell (`modules`, `conda_envs`, `gpu_types`, `disk_quota`, `which`), so an agent can check the setup a job needs before it spends a job on it.
