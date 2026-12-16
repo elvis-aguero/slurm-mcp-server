@@ -59,7 +59,7 @@ describe('limits', () => {
 describe('agent mode', () => {
   test('arbitrary-exec tools and unrendered-script submit are denied by name', () => {
     for (const n of ['ssh_exec', 'ssh_interactive', 'terminal_start', 'terminal_exec', 'slurm_submit_file']) assert.ok(AGENT_DENIED_TOOLS.has(n), n);
-    for (const n of ['slurm_submit', 'slurm_status', 'cluster_snapshot', 'slurm_logs']) assert.ok(!AGENT_DENIED_TOOLS.has(n), n);
+    for (const n of ['slurm_submit', 'slurm_status', 'cluster_snapshot', 'slurm_logs', 'session_start', 'session_exec', 'session_list', 'session_stop']) assert.ok(!AGENT_DENIED_TOOLS.has(n), n);
   });
   test('paths are confined to the workdir: no ~, no relative, no .. escape, no sibling prefix', () => {
     const w = '/home/u/proj';

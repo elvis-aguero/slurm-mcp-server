@@ -2078,11 +2078,26 @@ describe('guards: retry safety, hard caps, agent mode, job verdict', () => {
     } finally { await s.stop(); }
   });
 
-  test('session tools are not registered in agent mode (arbitrary commands)', async () => {
-    const s = await startServer({ env: mkEnv({ HPC_AGENT_MODE: '1', HPC_AGENT_ROOT: '/w', HPC_AGENT_LOCAL_ROOT: tmpdir() }) });
+  test('session tools are registered in agent mode: capped start, confined cwd, stop only its own', async () => {
+    const { env } = agentEnv({ FAKE_DYNAMIC_JOBS: '1', HPC_SESSIONS: join(tmpdir(), `sess-agent-${Date.now()}.json`),
+      HPC_LIMITS: JSON.stringify({ '*': { max_time: '00:30:00', max_mem: '8G', max_gpus: 0 } }) });
+    const s = await startServer({ env });
     try {
       const names = (await s.rpc('tools/list', {})).result.tools.map((t) => t.name);
-      for (const n of ['session_start', 'session_exec', 'session_list', 'session_stop']) assert.ok(!names.includes(n), n);
+      for (const n of ['session_start', 'session_exec', 'session_list', 'session_stop']) assert.ok(names.includes(n), n);
+      for (const n of ['ssh_exec', 'ssh_interactive', 'slurm_submit_file']) assert.ok(!names.includes(n), n);
+      const over = await s.call('session_start', { name: 'big', time: '02:00:00' });
+      assert.equal(over.isError, true); assert.match(over.text, /over the cap/);
+      assert.ok(!execs(s).some((e) => /sbatch/.test(e.cmd)), 'a refused start submits nothing');
+      const ok = await s.call('session_start', { name: 'dev', time: '00:20:00' });
+      assert.equal(ok.isError, false, ok.text);
+      const sub = execs(s).map((e) => e.cmd).find((c) => /sbatch/.test(c));
+      assert.match(sub, /--comment=/, 'the holder carries the tool tag');
+      const out = await s.call('session_exec', { session: 'dev', command: 'echo hi', cwd: '/etc' });
+      assert.equal(out.isError, true); assert.match(out.text, /session_exec rejected: .*outside/);
+      const inside = await s.call('session_exec', { session: 'dev', command: 'echo hi', cwd: `${ROOT_R}/sub` });
+      assert.equal(inside.isError, false, inside.text);
+      assert.match((await s.call('session_stop', { session: 'dev' })).text, /cancel sent/);
     } finally { await s.stop(); }
   });
 

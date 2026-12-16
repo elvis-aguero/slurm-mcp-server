@@ -228,7 +228,7 @@ The default list leaves out ten tools an agent does not need: the human-driven t
 | | `job_result` | One-call verdict for a finished job: exit code and reason, memory peak vs request, the job's own exit record, last log lines, ⚠ flags for "completed" jobs that did nothing |
 | | `job_wait` | Block until a job (or every task of an array) has finished, then return that verdict; one call instead of a polling loop |
 | | `cluster_probe` | Read-only lookups with no shell: `modules`, `conda_envs`, `gpu_types`, `disk_quota`, `which` |
-| | `session_start` `session_exec` `session_list` `session_stop` | A shell-like session: hold one compute node, run many commands on it (`srun --overlap`), working directory kept between commands. Not in agent mode |
+| | `session_start` `session_exec` `session_list` `session_stop` | A shell-like session: hold one compute node, run many commands on it (`srun --overlap`), working directory kept between commands. In agent mode too: the start is capped by `HPC_LIMITS` and tagged like `slurm_submit`, `cwd` is confined to the agent root, and `session_exec` is an arbitrary command on the held compute node (never the login node) |
 | | `cluster_snapshot` | Your jobs, pool and per-user usage, ⚠ warnings (also appended to every submit) |
 | | `cluster_switch` | Switch active cluster |
 | **Files** | `sync_files` | rsync between local and HPC |

@@ -3033,6 +3033,7 @@ server.tool('session_exec', 'Run ONE command in an open session, on its compute 
   if (!args.command.trim()) return refuseText('session_exec rejected: command is empty');
   if (args.command.length > 20000) return refuseText('session_exec rejected: command is longer than 20000 characters; put the long part in a file and run that');
   if (args.cwd != null && (!args.cwd.startsWith('/') || /[\u0000-\u001f\u007f']/.test(args.cwd))) return refuseText('session_exec rejected: cwd must be an absolute path without quotes');
+  if (AGENT_MODE && args.cwd != null) { const _e = await agentRemoteRealErr(args.cwd); if (_e) return refuseText(`session_exec rejected: ${_e}`); }
   let rows;
   try { rows = await sessionRows(); } catch (e) { return refuseText(`session_exec refused: could not read the queue (${briefSshError(e)}). The command was NOT run.`); }
   const s = findSession(rows, args.session);
