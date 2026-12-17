@@ -254,6 +254,20 @@ describe('guardCommand (persistent shell: the length cap only)', () => {
   });
 });
 
+describe('syncFailureText', () => {
+  test('the cause comes first: exit code and the end of rsync stderr; the command line is last and shortened', () => {
+    const e = Object.assign(new Error('Command failed: rsync -avz --partial -s -e ssh -o BatchMode=yes -o ControlPath=/tmp/x -- /local/a host:/remote/b'),
+      { status: 23, stderr: 'rsync: [sender] link_stat "/local/a" failed: No such file or directory (2)\nrsync error: some files/attrs were not transferred (code 23) at main.c(1338)\n' });
+    const t = M.syncFailureText(e);
+    assert.match(t, /^Sync failed \(rsync exit 23\):\nrsync: \[sender\] link_stat/);
+    assert.ok(t.indexOf('No such file') < t.indexOf('Command: rsync'), t);
+  });
+  test('without stderr the first line of the message is the cause; a timeout says so', () => {
+    assert.match(M.syncFailureText(new Error('Command failed: rsync -avz x\nsomething')), /^Sync failed:\nrsync -avz x\nCommand: rsync -avz x/);
+    assert.match(M.syncFailureText(Object.assign(new Error('spawnSync rsync ETIMEDOUT'), { code: 'ETIMEDOUT' })), /timed out after 300 s/);
+  });
+});
+
 describe('compressOutput', () => {
   test('empty output', () => assert.equal(M.compressOutput('ls', ''), '(no output)'));
   test('quiet command keeps first line', () => assert.equal(M.compressOutput('mkdir -p x', 'warn\nmore'), '✓ warn'));

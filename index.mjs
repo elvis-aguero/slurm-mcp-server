@@ -1490,7 +1490,7 @@ const server = new McpServer({
   version: '2.2.0',
 }, {
   capabilities: { logging: {} },
-  instructions: 'SLURM HPC tools via SSH. 34 tools for job management, file sync, monitoring, and interactive sessions. Supports multi-cluster setups.',
+  instructions: 'SLURM HPC tools via SSH: job management, file sync, monitoring, and shell-like sessions on a held compute node. Supports multi-cluster setups. HPC_TOOLS=full lists the tools the default list leaves out.',
 });
 
 // ---- Guards: tag + ledger, hard caps, agent mode (lib/wrapper.mjs, lib/ledger.mjs, lib/policy.mjs) -------------------------
@@ -3469,9 +3469,18 @@ server.tool('sync_files', 'Sync files between local and HPC via rsync', {
     }).trim());
     return { content: [{ type: 'text', text: out }] };
   } catch (e) {
-    return { content: [{ type: 'text', text: `Sync failed: ${String(e?.message ?? e)}` }], isError: true };
+    return { content: [{ type: 'text', text: syncFailureText(e) }], isError: true };
   }
 });
+
+// The cause first: rsync's exit code and the end of its stderr; the command line (ssh options, ControlPath) last, shortened.
+function syncFailureText(e) {
+  const stderr = String(e?.stderr ?? '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const cause = stderr.length ? stderr.slice(-4).join('\n') : String(e?.message ?? e).split('\n')[0].replace(/^Command failed: /, '').slice(0, 300);
+  const code = e?.status != null ? ` (rsync exit ${e.status})` : (e?.code === 'ETIMEDOUT' ? ' (timed out after 300 s)' : '');
+  const cmd = /^Command failed: (.*)$/m.exec(String(e?.message ?? ''))?.[1];
+  return `Sync failed${code}:\n${cause}${cmd ? `\nCommand: ${cmd.length > 200 ? `${cmd.slice(0, 200)} ...` : cmd}` : ''}`;
+}
 
 // --- tmux ---
 
@@ -3728,7 +3737,7 @@ export {
   parseSlurmTime, parseElapsed, parseResourceHistory, formatRecommendation, checkResourceWaste,
   memToMB, parseTres, validateSubmitArgs, RE_JOB_NAME, RE_PARTITION, RE_MEM, RE_ARRAY, RE_DEPENDENCY,
   VALID_JOB_ID, validateJobId, validatePath, validateSession, UNSAFE_PATH,
-  guardCommand, BLOCKED_PATTERNS, MAX_CMD_LENGTH, compressOutput,
+  guardCommand, BLOCKED_PATTERNS, MAX_CMD_LENGTH, compressOutput, syncFailureText,
   atomicWriteJson, readJsonOrQuarantine, withFileLock, reclaimStaleLock,
   aggregateSacctRows, isWatchExpired, isValidWatch, parseMemToMB, summarizeResourceReport,
   expandLogPattern, safePoll, pollState, taskKeyRanges, unitWeights, briefSshError,

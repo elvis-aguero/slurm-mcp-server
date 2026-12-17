@@ -133,6 +133,7 @@ describe('normal scenario', async () => {
   test('initialize declares the logging capability and instructions (B15)', () => {
     assert.deepEqual(s.init.result.capabilities.logging, {});
     assert.match(s.init.result.instructions, /SLURM HPC tools via SSH/);
+    assert.doesNotMatch(s.init.result.instructions, /\d+ tools/, 'no tool count in the banner: it would differ from the list the client sees');
     assert.equal(s.init.result.serverInfo.instructions, undefined, 'instructions are not stuffed into serverInfo');
   });
   test('heartbeat is written at startup, independent of the poll loop (B2)', async () => {
