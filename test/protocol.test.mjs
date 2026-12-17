@@ -168,8 +168,8 @@ describe('normal scenario', async () => {
   test('ssh_exec runs in the cwd it is given, and refuses a relative one', async () => {
     const r = await s.call('ssh_exec', { command: 'ls', cwd: '/home/u' });
     assert.equal(r.isError, false, r.text);
-    const logged = JSON.stringify(s.logEntries());
-    assert.ok(PERSISTENT ? true : /cd -- \/home\/u \|\| exit 1; ls/.test(logged), logged.slice(-400));
+    const cmd = execs(s).map((e) => e.cmd).filter((c) => /cd -- /.test(c)).at(-1);
+    assert.equal(cmd, PERSISTENT ? "cd -- '/home/u' || exit 1\nls" : 'cd -- /home/u || exit 1; ls');
     const bad = await s.call('ssh_exec', { command: 'ls', cwd: 'relative/dir' });
     assert.equal(bad.isError, true); assert.match(bad.text, /cwd must be an absolute path/);
   });
@@ -201,7 +201,7 @@ describe('normal scenario', async () => {
     assert.ok(e.length > 0);
     for (const x of e) {
       // Legacy: every command is its own `ssh host bash --login -c`. Persistent: commands run in one `-T host bash --noprofile
-      // --norc -s` shell, except ssh_exec, which keeps the login-shell path on purpose (module, conda activate).
+      // --norc -s` shell; ssh_exec too, unless it is called with login: true (module, conda activate).
       const ha = x.wrapped ? ['fake'] : ['-T', 'fake'];
       assert.deepEqual(x.argv.slice(0, cmOpts().length + ha.length), [...cmOpts(), ...ha]);
       assert.equal(x.wrapped || x.argv.at(-1) === 'bash --noprofile --norc -s', true, x.argv.at(-1));
@@ -327,6 +327,20 @@ describe('normal scenario', async () => {
     const r = await s.call('ssh_edit_file', { path: '/home/u/proj/never-read.txt', old_string: 'a', new_string: 'b' });
     assert.equal(r.isError, true); assert.match(r.text, PERSISTENT ? /read the file with ssh_read_file first/ : /needs the persistent shell/);
     assert.equal(s.logEntries().length, before === s.logEntries().length ? before : before, 'no write');
+  });
+  test('ssh_exec goes through the persistent shell by default: a multi-line command with quotes arrives intact; login:true takes the login-shell ssh', async () => {
+    const multi = `git commit -m "fix: a\n\nbody 'quoted'" && echo done`;
+    const r = await s.call('ssh_exec', { command: multi });
+    if (PERSISTENT) {
+      assert.equal(r.isError, false, r.text);
+      assert.equal(execs(s).map((e) => e.cmd).at(-1), multi, 'the command reached the remote shell byte for byte');
+      assert.ok(execs(s).at(-1).wrapped !== true, 'not the bash --login -c wrapper');
+      const lg = await s.call('ssh_exec', { command: 'ls', login: true });
+      assert.equal(lg.isError, false, lg.text);
+      assert.equal(execs(s).at(-1).wrapped, true, 'login:true is the legacy login-shell path');
+      const bad = await s.call('ssh_exec', { command: 'echo "x"', login: true });
+      assert.equal(bad.isError, true); assert.match(bad.text, /^BLOCKED:/);
+    } else assert.match(r.text, /^BLOCKED:/);
   });
   test('ssh_exec runs allowed commands', async () => {
     const r = await s.call('ssh_exec', { command: 'ls /home/u/proj' });
@@ -837,7 +851,7 @@ describe('master_unconfigured scenario (R2)', async () => {
     const r = await s.call('ssh_exec', { command: 'ls /home/u' });
     assert.equal(r.isError, false, r.text);
     assert.equal(r.text, 'a.txt\nb.txt');
-    assert.deepEqual(execs(s).at(-1).argv.slice(0, 3), ['-o', 'BatchMode=yes', 'fake']);
+    assert.deepEqual(execs(s).at(-1).argv.slice(0, 2 + hostArgs().length), ['-o', 'BatchMode=yes', ...hostArgs()]);
   });
   test('the poller completes watches without a ControlMaster', async () => {
     const r0 = await s.call('slurm_submit', { script: 'echo hi', job_name: 'nocm' });
@@ -1038,7 +1052,7 @@ describe('ProxyCommand=false only in ControlMaster mode (C1)', () => {
     try {
       const r = await s.call('ssh_exec', { command: 'ls /home/u' });
       assert.equal(r.text, 'a.txt\nb.txt');
-      assert.deepEqual(execs(s).at(-1).argv.slice(0, 3), ['-o', 'BatchMode=yes', 'fake']);
+      assert.deepEqual(execs(s).at(-1).argv.slice(0, 2 + hostArgs().length), ['-o', 'BatchMode=yes', ...hostArgs()]);
       assert.match(s.stderr(), /ControlPath for fake not resolvable via ssh -G/);
     } finally { await s.stop(); }
   });
@@ -1070,7 +1084,7 @@ describe('busy heartbeat during blocking ssh calls (C2)', () => {
       const tty = await s.tty();
       const hbFile = join(s.home, '.claude', 'hpc-pollers', `${tty}.json`);
       const t0 = Date.now();
-      const pending = s.call('ssh_exec', { command: 'ls /home/u', timeout: 60000 });
+      const pending = s.call('ssh_exec', { command: 'ls /home/u', timeout: 60000, login: true }); // the blocking (legacy login-shell) path; the persistent shell is async and needs no busy heartbeat
       const busy = await waitFor(async () => {
         let hb = null;
         try { hb = JSON.parse(readFileSync(hbFile, 'utf8')); } catch { /* mid-write */ }
@@ -1203,7 +1217,7 @@ describe('ControlPath unresolvable → fail-local (F1)', () => {
     const s = await startServer({ env: { FAKE_CONTROLPATH: '/tmp/fake cm/x', SLURM_MCP_POLL_MS: '600000' } });
     try {
       assert.equal((await s.call('ssh_exec', { command: 'ls' })).text, 'a.txt\nb.txt');
-      assert.deepEqual(execs(s).at(-1).argv.slice(0, 7), ['-o', 'BatchMode=yes', '-o', 'ControlPath="/tmp/fake cm/x"', '-o', 'ProxyCommand=false', 'fake']);
+      assert.deepEqual(execs(s).at(-1).argv.slice(0, 6 + hostArgs().length), ['-o', 'BatchMode=yes', '-o', 'ControlPath="/tmp/fake cm/x"', '-o', 'ProxyCommand=false', ...hostArgs()]);
       await s.call('sync_files', { direction: 'upload', local_path: '/tmp/x', remote_path: '~/x' });
       const rs = s.logEntries().filter(e => e.kind === 'rsync').at(-1);
       assert.equal(rs.argv[rs.argv.indexOf('-e') + 1], `ssh -o BatchMode=yes -o 'ControlPath="/tmp/fake cm/x"' -o ProxyCommand=false`);
@@ -1213,7 +1227,7 @@ describe('ControlPath unresolvable → fail-local (F1)', () => {
     const s = await startServer({ env: { FAKE_CONTROLPATH: '/tmp/fake-cm/%C', HPC_ALLOW_UNSAFE_REUSE: '1', SLURM_MCP_POLL_MS: '600000' } });
     try {
       assert.equal((await s.call('ssh_exec', { command: 'ls' })).text, 'a.txt\nb.txt');
-      assert.deepEqual(execs(s).at(-1).argv.slice(0, 3), ['-o', 'BatchMode=yes', 'fake']);
+      assert.deepEqual(execs(s).at(-1).argv.slice(0, 2 + hostArgs().length), ['-o', 'BatchMode=yes', ...hostArgs()]);
     } finally { await s.stop(); }
   });
   test('HPC_REQUIRE_MASTER=1 ignores the override', async () => {

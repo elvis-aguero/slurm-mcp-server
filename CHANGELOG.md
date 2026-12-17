@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## Unreleased
 
 ### Added
+- `ssh_exec` runs in the persistent shell by default (it used to take the login-shell path, which joined newlines and printed the login profile); `login: true` selects the login shell for a command that needs `module` or profile functions.
 - `ssh_exec` takes `cwd` (absolute): the command starts there. In the default persistent shell it takes quotes, heredocs and several lines (only the length cap applies; `HPC_EXEC_MAX`, default 500, up to 100000, sets it); the pattern guard applies to `HPC_SHELL=legacy` only.
 - `ssh_read_file` takes `offset` and `limit` (lines). New `ssh_edit_file`: replace one exact string, refused when the file was not read first, changed since, or `old_string` is missing or not unique; atomic replace.
 - Agent mode keeps `session_start`, `session_exec`, `session_list` and `session_stop` (capped and tagged start, `cwd` confined to the agent root).

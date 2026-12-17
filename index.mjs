@@ -1763,24 +1763,25 @@ function compressOutput(cmd, out) {
 server.tool('ssh_exec', 'Execute a command on HPC via SSH (runs on the login node: put heavy work in a job or a session)', {
   command: z.string().describe(`Shell command to run on HPC. Quotes, heredocs and several lines are fine in the default persistent shell (max ${MAX_CMD_LENGTH} chars, HPC_EXEC_MAX raises it). With HPC_SHELL=legacy: no quotes, heredoc, python -c or more than 2 lines.`),
   cwd: z.string().optional().describe('Absolute directory to run the command in (the command starts there; nothing carries over between calls)'),
+  login: z.boolean().optional().default(false).describe('Run in a login shell (profile scripts, `module`, conda functions) via a separate ssh. Default false: the persistent shell, which keeps newlines and quotes intact and prints no login-profile noise. Needed only when the command uses `module` or other profile functions. In login mode the legacy rules apply: no quotes, heredoc, python -c or more than 2 lines.'),
   // Why min 1000: Node treats timeout 0 as "no timeout", and the ssh call is
   // synchronous — it would block the whole server indefinitely.
   timeout: z.number().int().min(1000).max(600000).optional().default(30000).describe('Timeout in ms (1000-600000, default 30000)'),
   verbose: z.boolean().optional().default(false).describe('Force full output (bypass noise filter)'),
 }, async (args) => {
   // Hard block prohibited patterns
-  const blocked = guardCommand(args.command);
+  const blocked = guardCommand(args.command, args.login ? 'legacy' : SHELL_MODE);
   if (blocked) return { content: [{ type: 'text', text: blocked }], isError: true };
   let command = args.command;
   if (args.cwd != null) {
     const cwdBad = !args.cwd.startsWith('/') ? 'cwd must be an absolute path'
       : /[\u0000-\u001f\u007f]/.test(args.cwd) ? 'cwd contains a control character'
-      : (SHELL_MODE === 'legacy' && !/^[\w./@+:=,-]+$/.test(args.cwd)) ? 'with HPC_SHELL=legacy cwd may hold only letters, digits and _ . / @ + : = , -' : null;
+      : ((SHELL_MODE === 'legacy' || args.login) && !/^[\w./@+:=,-]+$/.test(args.cwd)) ? 'in a login shell (login: true or HPC_SHELL=legacy) cwd may hold only letters, digits and _ . / @ + : = , -' : null;
     if (cwdBad) return refuseText(`ssh_exec rejected: ${cwdBad}.`);
-    command = SHELL_MODE === 'persistent' ? `cd -- ${shq(args.cwd)} || exit 1\n${args.command}` : `cd -- ${args.cwd} || exit 1; ${args.command}`;
+    command = (SHELL_MODE === 'persistent' && !args.login) ? `cd -- ${shq(args.cwd)} || exit 1\n${args.command}` : `cd -- ${args.cwd} || exit 1; ${args.command}`;
   }
   try {
-    const out = await sshExec(command, args.timeout, { login: true }); // generic commands keep the login-shell environment
+    const out = await sshExec(command, args.timeout, { login: args.login }); // default: the persistent shell; login: true is the separate login-shell ssh
     // A manual call just proved the cluster reachable: end the poller's
     // backoff for it (up to 10 min) so watches resume on the next cycle.
     noteHostSuccess(SSH_HOST);

@@ -17,6 +17,7 @@ Execute a command on HPC via SSH.
 |------|------|:---:|---------|-------------|
 | command | string | ✅ | — | Shell command (max 500 chars; `HPC_EXEC_MAX` raises it, up to 100000). Quotes, heredocs and several lines are fine in the default persistent shell. |
 | cwd | string | ❌ | — | Absolute directory the command starts in (nothing carries over between calls) |
+| login | boolean | ❌ | false | Run in a login shell (profile scripts, `module`, conda functions) through a separate ssh, with the legacy rules (no quotes, heredoc, python -c, more than 2 lines). Default: the persistent shell, which keeps newlines and quotes intact and loads no profile (`module`/conda need `login: true`, `HPC_PREAMBLE` or `HPC_SHELL_LOGIN=1`) |
 | timeout | number | ❌ | 30000 | Timeout in milliseconds, integer 1000–600000 (0 = "no timeout" is rejected: the call is synchronous) |
 | verbose | boolean | ❌ | false | Force full output (bypass noise filter) |
 
