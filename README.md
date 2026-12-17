@@ -304,6 +304,8 @@ fail2ban prefer mode 1.
 
 ## Known limitations
 
+- **HOME must be on a local disk.** The submit lock (`lib/lock.mjs`, a `mkdir` lock with an owner file), the ledger, the watch and session files live under `~/.claude` (`HPC_LEDGER` and `HPC_SESSIONS` can point the ledger and the sessions file elsewhere; the rest follows `HOME`). On NFS the lock can fail under concurrent processes (stale attribute caches make a live owner look stale): measured on an Oscar compute node, where the four-process lock test lost updates on NFS and passed on tmpfs. Run the server on a machine whose home is local.
+
 - **Synchronous ssh calls block the event loop.** Tool handlers use `execFileSync`, so while one remote command runs (up to its timeout, max 10 min for `ssh_exec`), the server handles no other request and the poller waits. The heartbeat announces `busyUntil` for the duration, so other windows do not mistake the busy server for a dead one. Moving to async execution is planned.
 - **Windows clients are not supported.** Local paths (`sync_files`, state files under `~/.claude`), the tty detection and the ControlMaster checks assume a POSIX client (macOS / Linux).
 - **The Command Guard is not a security boundary.** It only catches quoting mistakes that break the `bash --login -c '...'` transport; `ssh_exec` runs arbitrary commands as your cluster user.

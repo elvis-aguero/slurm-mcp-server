@@ -111,9 +111,13 @@ describe('failure modes', () => {
     await assert.rejects(s.run('true'), (e) => e.dead && e.status === 255 && /Permission denied/.test(e.stderr));
   });
   test('the shell dying mid-command fails that call at once; the next call starts a new shell', async () => {
-    const s = mk();
+    // The test kills the shell process itself from outside. (It used to run `kill -9 $PPID` inside the command: where GNU `timeout` exists,
+    // as on a cluster, the command's parent is `timeout`, not the shell, so the shell survived and the call returned normally.)
+    let child;
+    const s = mk({ spawn: () => (child = bash()()) });
     await s.run('true');
-    const p = s.run('kill -9 $PPID; sleep 2', { timeoutMs: 10_000 });
+    const p = s.run('sleep 5', { timeoutMs: 10_000 });
+    setTimeout(() => child.kill('SIGKILL'), 300);
     await assert.rejects(p, (e) => e.dead);
     assert.equal((await s.run('echo back')).stdout, 'back\n');
     assert.equal(s.stats.spawns, 2);
